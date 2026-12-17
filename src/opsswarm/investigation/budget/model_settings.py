@@ -7,7 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from opsswarm.investigation.attempts import ModelPricing
 from opsswarm.investigation.budget.model_contracts import ModelProfile
-from opsswarm.investigation.settings import LlmSettings
+from opsswarm.investigation.settings import ModelIdentitySettings
 
 
 class ModelBudgetSettings(BaseSettings):
@@ -22,7 +22,7 @@ class ModelBudgetSettings(BaseSettings):
         return None if isinstance(value, str) and not value.strip() else value
 
     def to_profile(
-        self, settings: LlmSettings, pricing: ModelPricing | None
+        self, settings: ModelIdentitySettings, pricing: ModelPricing | None
     ) -> ModelProfile | None:
         if self.budget_profile_id is None or self.context_window_tokens is None or pricing is None:
             return None

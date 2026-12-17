@@ -18,6 +18,10 @@ from opsswarm.investigation.coordination.tables import InvestigationCoordination
 from opsswarm.investigation.persistence.lease import active_investigation_transaction
 from opsswarm.investigation.persistence.source_validation import reuse_validated_source
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
+from opsswarm.investigation.synthesis.abstention import (
+    SYNTHESIS_OUTCOME_POLICY,
+    SynthesisAbstentionResult,
+)
 from opsswarm.investigation.synthesis.contracts import (
     OpenHypothesis,
     OpenHypothesisProposal,
@@ -28,9 +32,8 @@ from opsswarm.investigation.synthesis.policy import validate_proposal_evidence
 from opsswarm.investigation.synthesis.tables import InvestigationOpenHypothesisRow
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 from opsswarm.investigation.workflow_versions import (
-    DYNAMIC_SECOND_ROUND_SYNTHESIS_GRAPH_VERSIONS,
-    DYNAMIC_SYNTHESIS_GRAPH_VERSIONS,
-    DYNAMIC_THIRD_ROUND_SYNTHESIS_GRAPH_VERSIONS,
+    DynamicStage,
+    supports_stage,
 )
 
 
@@ -44,7 +47,7 @@ async def validated_synthesis_call(
     call_id: UUID,
     *,
     expected_round_number: int | None = None,
-) -> tuple[ModelInput, SynthesisModelResult, ContextManifest]:
+) -> tuple[ModelInput, SynthesisModelResult | SynthesisAbstentionResult, ContextManifest]:
     """从当前业务材料重建一次成功动态综合调用。"""
 
     row = await session.scalar(
@@ -56,7 +59,7 @@ async def validated_synthesis_call(
     if (
         row is None
         or run.workflow_version != "v3"
-        or run.graph_version not in DYNAMIC_SYNTHESIS_GRAPH_VERSIONS
+        or not supports_stage(run.graph_version, DynamicStage.SYNTHESIS)
         or row.operation != CallOperation.SYNTHESIZE.value
         or row.kind != "model"
         or row.status != "succeeded"
@@ -72,7 +75,12 @@ async def validated_synthesis_call(
         raise TaskFactConflict("dynamic_synthesis_call_invalid", "开放假设缺少有效的成功综合调用")
     try:
         model_input = ModelInput.model_validate(row.model_input)
-        result = SynthesisModelResult.model_validate(row.call_result)
+        result = (
+            SynthesisAbstentionResult.model_validate(row.call_result)
+            if run.synthesis_outcome_policy == SYNTHESIS_OUTCOME_POLICY
+            and row.call_result.get("version") == "synthesis-abstention-result-v1"
+            else SynthesisModelResult.model_validate(row.call_result)
+        )
         manifest = ContextManifest.model_validate(row.context_manifest)
     except ValueError as error:
         raise TaskFactConflict(
@@ -109,7 +117,7 @@ async def validated_open_hypothesis(
     if (
         run is None
         or run.workflow_version != "v3"
-        or run.graph_version not in DYNAMIC_SYNTHESIS_GRAPH_VERSIONS
+        or not supports_stage(run.graph_version, DynamicStage.SYNTHESIS)
         or plan_row is None
         or plan_row.investigation_run_id != row.investigation_run_id
     ):
@@ -120,11 +128,11 @@ async def validated_open_hypothesis(
         round_number not in (1, 2, 3)
         or (
             round_number == 2
-            and run.graph_version not in DYNAMIC_SECOND_ROUND_SYNTHESIS_GRAPH_VERSIONS
+            and not supports_stage(run.graph_version, DynamicStage.SECOND_ROUND_SYNTHESIS)
         )
         or (
             round_number == 3
-            and run.graph_version not in DYNAMIC_THIRD_ROUND_SYNTHESIS_GRAPH_VERSIONS
+            and not supports_stage(run.graph_version, DynamicStage.THIRD_ROUND_SYNTHESIS)
         )
     ):
         raise TaskFactConflict("open_hypothesis_source_invalid", "开放假设轮次不受当前图支持")
@@ -159,7 +167,8 @@ async def validated_open_hypothesis(
             "open_hypothesis_integrity_violation", "开放假设内容无法通过校验"
         ) from error
     if (
-        OpenHypothesis.from_proposal(called.proposal) != record.hypothesis
+        not isinstance(called, SynthesisModelResult)
+        or OpenHypothesis.from_proposal(called.proposal) != record.hypothesis
         or row.created_at < plan.created_at
         or row.created_at < source_call.finished_at
     ):
@@ -218,11 +227,11 @@ class OpenHypothesisStore:
                 round_number not in (1, 2, 3)
                 or (
                     round_number == 2
-                    and run.graph_version not in DYNAMIC_SECOND_ROUND_SYNTHESIS_GRAPH_VERSIONS
+                    and not supports_stage(run.graph_version, DynamicStage.SECOND_ROUND_SYNTHESIS)
                 )
                 or (
                     round_number == 3
-                    and run.graph_version not in DYNAMIC_THIRD_ROUND_SYNTHESIS_GRAPH_VERSIONS
+                    and not supports_stage(run.graph_version, DynamicStage.THIRD_ROUND_SYNTHESIS)
                 )
             ):
                 raise TaskFactConflict(
@@ -234,7 +243,7 @@ class OpenHypothesisStore:
                 source_call_id,
                 expected_round_number=round_number,
             )
-            if called.proposal != proposal:
+            if not isinstance(called, SynthesisModelResult) or called.proposal != proposal:
                 raise TaskFactConflict(
                     "open_hypothesis_call_mismatch", "开放假设与综合调用返回不一致"
                 )

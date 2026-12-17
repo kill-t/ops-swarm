@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
+import { operatorFormActor, operatorFormMode } from "../services/operator-session";
 import type { Incident } from "../types/incidents";
 import type { IncidentReport } from "../types/reports";
 
@@ -13,17 +14,23 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  generate: [actorId: string];
+  generate: [actorId: string | undefined];
   refresh: [];
 }>();
 
 const actorId = ref("engineer-001");
+const mode = computed(() => operatorFormMode("manage_report"));
+const actor = computed(() => operatorFormActor("manage_report", actorId.value));
+const disposition = computed(() => {
+  const content = props.report?.content;
+  return content?.schema_version === "incident-report.v2" ? content.candidate_disposition : null;
+});
 const canGenerate = computed(
   () =>
     props.incident.status === "closed" &&
     props.report === null &&
     !props.loading &&
-    actorId.value.trim().length > 0,
+    actor.value !== null,
 );
 
 watch(
@@ -60,7 +67,7 @@ function formatConfidence(value: number): string {
 }
 
 function generate(): void {
-  if (canGenerate.value) emit("generate", actorId.value.trim());
+  if (canGenerate.value) emit("generate", actor.value?.actor_id);
 }
 
 function printReport(): void {
@@ -102,6 +109,9 @@ function printReport(): void {
       <p>{{ error }}</p>
       <button class="icon-button" type="button" @click="emit('refresh')">重新读取</button>
     </div>
+    <p v-else-if="report === null && mode === 'readonly'" class="empty-state">
+      尚未生成复盘报告。
+    </p>
     <div v-else-if="report === null" class="report-generation-panel">
       <div class="report-boundary">
         <strong>只冻结已提交事实</strong>
@@ -109,10 +119,10 @@ function printReport(): void {
           报告由 Incident、处置链路和追加式时间线确定性生成。浏览器不能填写根因、执行结果或验证结论。
         </span>
       </div>
-      <label>
+      <label v-if="mode === 'legacy'">
         报告生成操作者
         <input v-model="actorId" type="text" maxlength="100" autocomplete="off" />
-        <small>当前没有登录认证，此字段仅作为本地审计声明。</small>
+        <small>兼容模式下，此字段用于本地审计。</small>
       </label>
       <button
         class="decision-button generate-report"
@@ -159,9 +169,27 @@ function printReport(): void {
       <section class="report-section">
         <div class="report-section-heading">
           <span>01</span>
-          <h3>根因与证据</h3>
+          <h3>{{ disposition ? "开放假设与审查" : "根因与证据" }}</h3>
         </div>
-        <template v-if="report.content.workroom.evidence_board?.primary_hypothesis">
+        <template v-if="disposition">
+          <p class="report-primary-statement">{{ disposition.hypothesis.hypothesis.statement }}</p>
+          <p class="report-supporting-text">
+            {{ disposition.review.support_is_sufficient ? "审查认为支持充分" : "审查认为支持不足" }}。
+            {{ disposition.review.rationale }}
+          </p>
+          <ul v-if="disposition.hypothesis.hypothesis.unresolved_questions.length">
+            <li v-for="question in disposition.hypothesis.hypothesis.unresolved_questions" :key="question">
+              {{ question }}
+            </li>
+          </ul>
+          <ul>
+            <li v-for="evidence in disposition.evidence" :key="evidence.evidence_id">
+              {{ { supports: "支持证据", refutes: "反证", context: "处置依据" }[evidence.relation] }}
+              <code>{{ evidence.evidence_id }}</code>
+            </li>
+          </ul>
+        </template>
+        <template v-else-if="report.content.workroom.evidence_board?.primary_hypothesis">
           <p class="report-primary-statement">
             {{ report.content.workroom.evidence_board.primary_hypothesis.statement }}
           </p>
@@ -200,7 +228,15 @@ function printReport(): void {
           <span>02</span>
           <h3>处置与审批</h3>
         </div>
-        <template v-if="report.content.workroom.action_plan">
+        <template v-if="disposition">
+          <p class="report-primary-statement">{{ disposition.plan_summary }}</p>
+          <dl class="report-inline-facts">
+            <div><dt>白名单动作</dt><dd>{{ disposition.action_type }}</dd></div>
+            <div><dt>风险等级</dt><dd>{{ disposition.risk_level }}</dd></div>
+            <div><dt>核验审批</dt><dd>第 {{ disposition.verification_version }} 版由 {{ disposition.approved_by_id }} 批准</dd></div>
+          </dl>
+        </template>
+        <template v-else-if="report.content.workroom.action_plan">
           <p class="report-primary-statement">{{ report.content.workroom.action_plan.summary }}</p>
           <dl class="report-inline-facts">
             <div>
@@ -231,7 +267,21 @@ function printReport(): void {
           <span>03</span>
           <h3>执行与恢复验证</h3>
         </div>
-        <dl class="report-inline-facts">
+        <dl v-if="disposition" class="report-inline-facts">
+          <div><dt>执行时间</dt><dd>{{ formatTime(disposition.executed_at) }}</dd></div>
+          <div><dt>操作标识</dt><dd><code>{{ disposition.operation_id }}</code></dd></div>
+          <div><dt>验证结果</dt><dd>订单恢复</dd></div>
+          <div>
+            <dt>业务采样</dt>
+            <dd>
+              {{ disposition.samples.length }} 次
+              <span v-for="sample in disposition.samples" :key="sample.sequence">
+                HTTP {{ sample.observation?.http_status }}
+              </span>
+            </dd>
+          </div>
+        </dl>
+        <dl v-else class="report-inline-facts">
           <div>
             <dt>执行状态</dt>
             <dd>{{ report.content.workroom.operation_execution?.status ?? "没有执行记录" }}</dd>

@@ -10,14 +10,14 @@ from uuid import uuid4
 from opsswarm.database import Database, DatabaseSettings
 from opsswarm.database.asyncio_compat import create_selector_event_loop
 from opsswarm.execution.release_jobs.client import ReleaseDispatchClient
-from opsswarm.execution.release_jobs.job_store import ReleaseExecutionJobStore
+from opsswarm.execution.release_jobs.dispatch_store import ReleaseExecutionDispatchStore
 from opsswarm.execution.release_jobs.worker import ReleaseExecutionWorker
 
 
 async def run(*, once: bool) -> bool | None:
     database = Database(DatabaseSettings().database_url)
     worker = ReleaseExecutionWorker(
-        ReleaseExecutionJobStore(database.session_factory),
+        ReleaseExecutionDispatchStore(database.session_factory),
         client=ReleaseDispatchClient(),
         worker_id=f"release-{uuid4().hex}",
     )

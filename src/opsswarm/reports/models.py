@@ -1,15 +1,18 @@
 """确定性事故复盘报告的稳定结构。"""
 
 from datetime import UTC, datetime
-from typing import Final, Literal, Self
+from typing import Annotated, Final, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from opsswarm.incidents import ActorType, IncidentEventType, IncidentSeverity, IncidentStatus
+from opsswarm.investigation.models import InvestigationDataSourceMode, InvestigationRunStatus
+from opsswarm.reports.disposition import CandidateDisposition
 from opsswarm.workroom import WorkroomSnapshot
 
 REPORT_SCHEMA_VERSION: Final[Literal["incident-report.v1"]] = "incident-report.v1"
+LIVE_REPORT_SCHEMA_VERSION: Final[Literal["incident-report.v2"]] = "incident-report.v2"
 
 
 class StrictReportModel(BaseModel):
@@ -65,10 +68,9 @@ class IncidentReportTimelineEntry(StrictReportModel):
         return value.astimezone(UTC)
 
 
-class IncidentReportContent(StrictReportModel):
+class _ReportSnapshot(StrictReportModel):
     """只由已持久化业务事实生成的复盘内容。"""
 
-    schema_version: Literal["incident-report.v1"] = REPORT_SCHEMA_VERSION
     generated_at: datetime
     generated_by_id: str = Field(min_length=1, max_length=100)
     incident: IncidentReportIncident
@@ -95,15 +97,49 @@ class IncidentReportContent(StrictReportModel):
         return self
 
 
+class IncidentReportContent(_ReportSnapshot):
+    schema_version: Literal["incident-report.v1"] = REPORT_SCHEMA_VERSION
+
+
+class LiveIncidentReportContent(_ReportSnapshot):
+    schema_version: Literal["incident-report.v2"] = LIVE_REPORT_SCHEMA_VERSION
+    candidate_disposition: CandidateDisposition
+
+    @model_validator(mode="after")
+    def validate_candidate_disposition(self) -> Self:
+        disposition = self.candidate_disposition
+        convergence = disposition.convergence
+        run = self.workroom.investigation
+        if (
+            run is None
+            or run.data_source_mode is not InvestigationDataSourceMode.LIVE
+            or run.status is not InvestigationRunStatus.SETTLED
+            or run.id != convergence.investigation_run_id
+            or run.id != disposition.hypothesis.investigation_run_id
+            or self.incident.id != convergence.incident_id
+            or convergence.outcome != "recovered"
+            or convergence.after_status is not IncidentStatus.RESOLVED
+            or convergence.after_version + 1 != self.incident.version
+            or convergence.created_at != self.incident.resolved_at
+        ):
+            raise ValueError("现场复盘必须绑定关闭前的成功恢复周期")
+        return self
+
+
+type ReportContent = Annotated[
+    IncidentReportContent | LiveIncidentReportContent, Field(discriminator="schema_version")
+]
+
+
 class StoredIncidentReport(StrictReportModel):
     """数据库中不可变报告快照及其完整性摘要。"""
 
     id: UUID
     incident_id: UUID
     incident_version: int = Field(ge=1)
-    schema_version: Literal["incident-report.v1"]
+    schema_version: Literal["incident-report.v1", "incident-report.v2"]
     content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    content: IncidentReportContent
+    content: ReportContent
     created_at: datetime
 
     @field_validator("created_at")

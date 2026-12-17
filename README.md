@@ -1,94 +1,113 @@
 # OpsSwarm
 
-OpsSwarm 是一个基于 Python 的多 Agent 事故响应系统，用于在本地 Docker Compose 环境演练订单服务故障。它接收告警，组织日志、指标和变更调查，在人工审批后执行受控回滚，并通过订单接口的实测响应判断服务是否恢复。工程师可在 Web 协作台查看证据、补充信息和处理审批。
+OpsSwarm 是一个用来演练订单服务故障的本地多 Agent 事故响应台。它把告警、证据、人工审批、回滚回执和恢复采样串在同一条事故记录上，方便从工作台追到每一步的原始依据。
 
-## 核心功能
+![跨事故工作台，显示周期统计和待办](docs/screenshots/workbench.png)
 
-- **多 Agent 调查**。协调 Agent 根据事故信息分配专业任务，调查结果附带数据来源和时间窗口。审查 Agent 可以根据证据缺口提出补查，各轮调查共享调用次数、Token、费用和时限预算。
-- **人工协作与恢复**。系统将调查任务、证据和人工决定写入 PostgreSQL，使用 LangGraph checkpoint 恢复中断的工作流。进入人工等待时释放 Worker，工程师提交补充信息后可触发重新评估。
-- **受控回滚与验证**。审批绑定具体方案和核验依据。执行器仅调用本地演练环境的白名单操作，重复提交复用原操作。系统用 HTTP 探针确认恢复，明确未恢复时可在原预算内再调查一次并转交工程师。
+## 一次事故如何处理
 
-## 本地运行
+1. **调查。** 告警进入作战室后，工程师发起调查。Agent 按轮次查阅日志、指标和变更，独立审查证据，必要时补查或交给工程师补充。
+2. **核对。** 可以展开原始证据、查看调查预算，也可以在事故内向 Agent 追问。回答引用可跳回对应调查、轮次和专业任务。
+3. **处置。** 工程师提交方案和核验结果，审批者审阅并确认，执行者派发。演练中的自动执行范围为一次获批的订单服务版本回滚。
+4. **验证与复盘。** 系统用连续业务采样判断订单是否恢复，页面可读回执行回执、各次采样和最终状态。明确未恢复时，只能在原预算内发起一次回流调查，再交由人工接管。关闭事故后可以冻结复盘、跟踪改进行动并确认供后续调查引用的经验。
 
-### 1. 安装工具
+<details>
+<summary>查看处置与恢复验证截图</summary>
 
-以下命令以 Windows PowerShell 为例。安装并启动 Docker Desktop，使用 Linux 容器，确认 Docker Compose 为 **2.24.4 或更高版本**。首次构建需要联网拉取容器镜像并安装依赖。[Docker Desktop 安装指南](https://docs.docker.com/desktop/setup/install/windows-install/) · [Compose 版本要求](https://docs.docker.com/reference/compose-file/merge/#replace-value)
+**正常恢复**。页面展示回滚回执、三个有效的订单样本及已释放的调查槽位。
 
-尚未安装 Git 或 uv 时，可用 WinGet 安装所缺工具。安装后重新打开 PowerShell。[Git 安装指南](https://git-scm.com/install/windows) · [uv 安装指南](https://docs.astral.sh/uv/getting-started/installation/)
+![正常恢复案例的回滚和采样证据](docs/screenshots/recovery.png)
 
-```powershell
-winget install --id Git.Git -e --source winget
-winget install --id astral-sh.uv -e
-```
+**失败回流**。页面展示三个 HTTP 500、调查槽位保留和人工接管状态。
 
-确认命令可用，并检查 Docker 服务端是否已启动。
+![失败回流案例的处置与验证](docs/screenshots/reflow.png)
 
-```powershell
-git --version
-uv --version
-docker version
-docker compose version
-```
+</details>
 
-### 2. 克隆仓库并安装 Python 依赖
+以上截图来自本地演练，使用脚本模型和模拟订单服务。
+
+## 快速启动
+
+需要 Git、Python 3.12、`uv`、PowerShell，以及已启动 Linux 引擎的 Docker Desktop。Docker Compose v2 需要支持 `!reset` 和 `!override`。默认演练自动生成临时角色凭据，并使用容器内的固定模型。
+
+在 PowerShell 中运行以下命令。
 
 ```powershell
 git clone https://github.com/kill-t/ops-swarm.git
 cd ops-swarm
-uv python install 3.12
-uv sync --locked
+uv sync --locked --no-dev
+
+$demo = '.pytest_cache/local-demo/quickstart'
+.\scripts\local-demo.ps1 -DemoDirectory $demo -Action Start
+.\scripts\local-demo.ps1 -DemoDirectory $demo -Action Check
+.\scripts\local-demo.ps1 -DemoDirectory $demo -Action Run -Scenario recovery
 ```
 
-`uv sync --locked` 按仓库的锁文件安装依赖，并创建项目虚拟环境 `.venv`。
+首次启动会构建镜像、运行 PostgreSQL 迁移并等待服务就绪。预检会核对健康状态、身份、构建版本和时钟连续性。若预检失败，报告保存在演练目录的 `runs/<case-id>/report.json`。
 
-### 3. 启动演练服务并预检
+运行场景后，打开[跨事故工作台](http://127.0.0.1:35173/workbench)，用 `.pytest_cache/local-demo/quickstart/config.json` 内的 `tokens.engineer` 登录。在主导航进入「事故作战室」，选择新创建的订单事故，就能查看证据、处置与验证结果。测试审批和派发视图时分别使用 `tokens.approver` 和 `tokens.executor`，告警源凭据仅用于摄取告警。生成的凭据有效期为八小时，请在本机保存。
+
+`-Scenario` 支持三个场景。每次运行创建一条新事故。
+
+| 场景 | 打开页面后可看到 |
+| --- | --- |
+| `handoff` | 动态补查、人工补充、重评和候选 |
+| `recovery` | 独立审批、一次回滚、三次业务采样及恢复结果 |
+| `reflow` | 未恢复后的重新取证、独立复查和人工接管 |
+
+按顺序运行场景。结束时执行以下命令，停机后数据卷和演练报告仍可读回。
 
 ```powershell
-.\scripts\local-demo.ps1 -Action Start
-.\scripts\local-demo.ps1 -Action Check
+.\scripts\local-demo.ps1 -DemoDirectory $demo -Action Stop
 ```
 
-首次启动会构建应用镜像、初始化数据库和 checkpoint，并生成本地演示身份。演示使用仓库内的脚本模型，无需配置 `.env` 或模型 API 密钥。数据库、监控和前端由 Compose 启动。预检检查服务、身份、镜像与数据库迁移版本以及容器 UTC 时钟。
+## 环境配置
 
 | 服务 | 本机地址 |
 | --- | --- |
-| 事故协作台 | <http://127.0.0.1:35173> |
-| 控制面健康检查 | <http://127.0.0.1:38080/health> |
+| Web 工作台 | [127.0.0.1:35173/workbench](http://127.0.0.1:35173/workbench) |
+| 控制 API 健康检查 | [127.0.0.1:38080/health](http://127.0.0.1:38080/health) |
+| 模拟订单服务 | [127.0.0.1:38001](http://127.0.0.1:38001) |
+| 模拟变更服务 | [127.0.0.1:38002](http://127.0.0.1:38002) |
 
-### 4. 运行场景并停止服务
+PostgreSQL、Redis 和遥测组件通过 Compose 内部网络连接。项目的回滚和故障注入面向本地模拟订单服务。
 
-预检通过后，按需选择下列一条场景命令。每次运行都会创建一个新事故。
+<details>
+<summary>可选：配置自己的模型</summary>
 
-```powershell
-.\scripts\local-demo.ps1 -Action Run -Scenario handoff
-.\scripts\local-demo.ps1 -Action Run -Scenario recovery
-.\scripts\local-demo.ps1 -Action Run -Scenario reflow
-```
-
-| 场景 | 演练内容 |
-| --- | --- |
-| `handoff` | 用固定数据演练多轮补查、重启后读回人工等待记录，以及提交补充材料后的重新评估 |
-| `recovery` | 演练人工审批、单次回滚和订单恢复验证 |
-| `reflow` | 演练回滚后仍未恢复时的新一轮取证、独立复查和人工接管 |
+先停止脚本模型演练。两种模式使用不同数据卷，共用同一组本机端口。
 
 ```powershell
-.\scripts\local-demo.ps1 -Action Status
-.\scripts\local-demo.ps1 -Action Stop
+Copy-Item .env.example .env.local-release
+.\scripts\local-demo.ps1 -DemoDirectory .pytest_cache/local-demo/model-auth -Action Prepare
 ```
 
-停止服务会保留数据卷。演示手册包含报告位置和登录方式。[本地演示手册](docs/local-demo.md) · [自配模型与身份](docs/local-release.md)
+在 `.env.local-release` 中设置 `OPSSWARM_OPERATOR_AUTH_MODE=bearer`，并从 `.pytest_cache/local-demo/model-auth/demo.env` 复制 `OPSSWARM_OPERATOR_AUTH_CREDENTIALS`。浏览器登录用同目录 `config.json` 里的令牌。其余必填字段见下表和 [环境变量示例](.env.example)。
 
-## 系统架构
-
-| 层 | 职责 |
+| 变量 | 用途 |
 | --- | --- |
-| Web 与控制面 | Vue 提供事故协作台，FastAPI 提供业务 API 和可重放的 SSE 时间线 |
-| 调查 Worker | LangGraph 编排任务分派、并行调查和补查，LangChain 负责模型适配、工具调用和结构化输出 |
-| 数据与取证 | PostgreSQL 保存业务状态、任务和审计记录，日志与指标通过只读 MCP 服务查询，变更通过独立适配器查询 |
-| 演练与处置 | Docker Compose 运行订单故障环境，独立 Worker 消费执行与恢复验证任务 |
+| `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` | 模型认证、容器可访问的 OpenAI 兼容端点和模型名 |
+| `LLM_BUDGET_PROFILE_ID`、`LLM_CONTEXT_WINDOW_TOKENS` | 预算配置标识和模型上下文窗口 |
+| `LLM_INPUT_COST_PER_MILLION_USD`、`LLM_OUTPUT_COST_PER_MILLION_USD` | 每百万输入、输出 Token 的美元价格 |
 
-## 代码入口
+模型需要支持工具调用。真实模型请求可能产生费用。
 
-- 控制面和 API。[控制面代码](src/opsswarm/control_plane) · [API 设计](docs/architecture/05-api-design.md)
-- Agent 分工、上下文和共享预算。[调查模块](src/opsswarm/investigation) · [Agent 系统设计](docs/architecture/65-agent-system-design.md)
-- 本地故障、回滚和恢复验证。[故障演练](src/opsswarm/fault_lab) · [执行模块](src/opsswarm/execution) · [恢复验证模块](src/opsswarm/verification)
+```powershell
+.\scripts\local-release.ps1 -EnvFile .env.local-release -Action Start
+.\scripts\local-release.ps1 -EnvFile .env.local-release -Action Stop
+```
+
+</details>
+
+## 仓库结构
+
+| 目录 | 内容 |
+| --- | --- |
+| [`web/`](web/) | Vue 3、TypeScript 作战室、工作台、问答和复盘页面 |
+| [`src/opsswarm/`](src/opsswarm/) | FastAPI 控制面、LangGraph 调查、独立 Worker、审批及恢复验证 |
+| [`alembic/`](alembic/) | PostgreSQL 迁移 |
+| [`docker/`](docker/) | 前后端镜像、Nginx 代理、数据库初始化及遥测配置 |
+| [`scripts/`](scripts/) | 本地演练、启动和停机入口 |
+| [`docs/screenshots/`](docs/screenshots/) | 演练界面截图 |
+
+业务事实、审计和审批写入 PostgreSQL，LangGraph 使用独立 checkpoint 保存恢复位置。模型负责调查建议与解释，服务端按固定的角色、预算和状态规则决定命令能否执行。

@@ -45,11 +45,11 @@ function formatTime(value: string): string {
     <div class="governance-summary">
       <div>
         <span>筛选结果</span>
-        <strong>{{ total }}</strong>
+        <strong>{{ asOf ? total : "—" }}</strong>
       </div>
       <div>
         <span>当前页逾期</span>
-        <strong>{{ overdueCount }}</strong>
+        <strong>{{ asOf ? overdueCount : "—" }}</strong>
       </div>
       <div>
         <span>服务器观察时间</span>
@@ -65,7 +65,10 @@ function formatTime(value: string): string {
       当前筛选条件下没有未完成行动项。
     </p>
 
-    <ol v-else class="governance-action-list">
+    <p v-else-if="total > items.length" class="governance-boundary">
+      当前显示 {{ items.length }} / {{ total }} 项，可按负责人或逾期状态缩小范围。
+    </p>
+    <ol v-if="!error && items.length" class="governance-action-list">
       <li
         v-for="entry in items"
         :key="entry.action_item.id"
@@ -81,7 +84,7 @@ function formatTime(value: string): string {
             <span v-if="entry.overdue" class="governance-overdue">已逾期</span>
           </div>
           <RouterLink
-            :to="{ name: 'incidents', params: { incidentId: entry.incident.id } }"
+            :to="{ name: 'incidents', params: { incidentId: entry.incident.id }, query: { tab: 'report' } }"
             class="governance-incident-link"
           >
             返回事故复盘

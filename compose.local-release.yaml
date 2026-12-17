@@ -7,16 +7,18 @@ x-release-auth: &release-auth
 x-release-db: &release-db
   OPSSWARM_DATABASE_URL: postgresql+psycopg://opsswarm:local-development-only@control-db:5432/opsswarm
 
-x-release-model: &release-model
-  <<: *release-db
-  LLM_API_KEY: ${LLM_API_KEY:?请配置模型密钥}
-  LLM_BASE_URL: ${LLM_BASE_URL:?请配置模型地址}
+x-release-model-profile: &release-model-profile
   LLM_MODEL: ${LLM_MODEL:?请配置模型名称}
   LLM_STRUCTURED_OUTPUT_METHOD: function_calling
   LLM_BUDGET_PROFILE_ID: ${LLM_BUDGET_PROFILE_ID:?请配置预算模型标识}
   LLM_CONTEXT_WINDOW_TOKENS: ${LLM_CONTEXT_WINDOW_TOKENS:?请配置模型窗口}
   LLM_INPUT_COST_PER_MILLION_USD: ${LLM_INPUT_COST_PER_MILLION_USD:?请配置输入单价}
   LLM_OUTPUT_COST_PER_MILLION_USD: ${LLM_OUTPUT_COST_PER_MILLION_USD:?请配置输出单价}
+
+x-release-model: &release-model
+  <<: [*release-db, *release-model-profile]
+  LLM_API_KEY: ${LLM_API_KEY:?请配置模型密钥}
+  LLM_BASE_URL: ${LLM_BASE_URL:?请配置模型地址}
 
 x-release-worker: &release-worker
   image: ${OPSSWARM_RUNTIME_IMAGE:-ops-swarm-runtime:local}
@@ -41,7 +43,8 @@ services:
     command: [postgres, -c, timezone=UTC, -c, jit=off]
   control-api:
     environment:
-      <<: *release-auth
+      <<: [*release-auth, *release-model-profile]
+      OPSSWARM_INCIDENT_QA_ENABLED: "true"
       OPSSWARM_EXECUTOR_REQUEST_TIMEOUT_SECONDS: "6"
     ports: !override ["127.0.0.1:38080:8000"]
     depends_on:
@@ -98,7 +101,6 @@ services:
   investigation-worker-live:
     environment:
       <<: *release-model
-      OPSSWARM_WORKER_ENABLE_DYNAMIC_WORKFLOW: "true"
       OPSSWARM_WORKER_LEASE_DURATION_SECONDS: "360"
       OPSSWARM_WORKER_PROCESSING_TIMEOUT_SECONDS: "300"
       OPSSWARM_INVESTIGATION_CHANGE_PROVIDER: simulator
@@ -112,6 +114,10 @@ services:
   candidate-evaluation-worker:
     environment: *release-model
     depends_on: *release-workers-ready
+  question-worker:
+    <<: *release-worker
+    command: [python, -m, opsswarm.investigation.qa.main]
+    environment: *release-model
   human-review-worker:
     environment: *release-model
     depends_on: *release-workers-ready

@@ -9,8 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from opsswarm.execution.release.observer import utc_now
 from opsswarm.execution.release.tables import CandidateReleaseRequestRow
-from opsswarm.execution.release_jobs.store import lock_parent
 from opsswarm.investigation.candidate.contracts import CandidateSource
+from opsswarm.investigation.candidate.locking import lock_candidate_parent
 from opsswarm.investigation.candidate.tables import CandidateJobRow
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.human_wait.state import lock_wait_run
@@ -20,7 +20,6 @@ from opsswarm.investigation.settlement.contracts import (
     EVENT_TYPE,
     SettlementContent,
     SettlementError,
-    SettlementRecord,
     SettlementView,
 )
 from opsswarm.investigation.settlement.eligibility import eligible_recoveries
@@ -58,10 +57,7 @@ class CandidateSettlementStore:
                         "candidate_settlement_integrity_violation", "父终态缺少收尾事实"
                     )
                 return SettlementView(record=None)
-            return SettlementView(record=await self._read(session, run))
-
-    async def _read(self, session: AsyncSession, run: InvestigationRunRow) -> SettlementRecord:
-        return await read_settlement(session, run, clock=self._clock)
+            return SettlementView(record=await read_settlement(session, run))
 
     async def settle_next(self) -> bool:
         skipped: list[UUID] = []
@@ -93,7 +89,7 @@ class CandidateSettlementStore:
                 )
                 if work is None:
                     continue
-                run = await lock_parent(
+                run = await lock_candidate_parent(
                     session, recovery.investigation_run_id, recovery.candidate_job_id
                 )
                 existing = await session.scalar(
@@ -102,9 +98,9 @@ class CandidateSettlementStore:
                     )
                 )
                 if existing is not None:
-                    await self._read(session, run)
+                    await read_settlement(session, run)
                     continue
-                source = await execution_source(session, run, recovery.id, clock=self._clock)
+                source = await execution_source(session, run, recovery.id)
                 view = await recovery_view(session, recovery, run, source)
                 if not await _eligible(session, run, recovery, view):
                     continue
@@ -157,7 +153,7 @@ class CandidateSettlementStore:
                 await session.flush()
                 run.status, run.completed_at, run.updated_at = "settled", now, now
                 await session.flush()
-                await self._read(session, run)
+                await read_settlement(session, run)
                 return True
         return False
 

@@ -1,16 +1,23 @@
 """把已验证来源投影为待审核事实草稿，不归纳新规律。"""
 
+from uuid import uuid5
+
 from opsswarm.experience.contracts import (
     ExperienceDraft,
     ExperienceError,
     ExperienceEvidenceReference,
     ExperienceSource,
+    ExperienceSourceValue,
+    LiveExperienceSource,
 )
+from opsswarm.reports.models import LiveIncidentReportContent
 
 
-def project_source(source: ExperienceSource) -> ExperienceDraft:
+def project_source(source: ExperienceSourceValue) -> ExperienceDraft:
     """保留原判断强度与反证关系，不输出处置指令。"""
     try:
+        if isinstance(source, LiveExperienceSource):
+            return _project_live_source(source)
         return _project_source(source)
     except ExperienceError:
         raise
@@ -55,4 +62,52 @@ def _project_source(source: ExperienceSource) -> ExperienceDraft:
         sample_ids=tuple(item.id for item in verification.samples),
         hypothesis_status=hypothesis.status.value,
         verifier_name=verification.verifier_name,
+    )
+
+
+def _project_live_source(source: LiveExperienceSource) -> ExperienceDraft:
+    source = LiveExperienceSource.model_validate(source.model_dump(mode="python"))
+    content = source.report.content
+    assert isinstance(content, LiveIncidentReportContent)
+    disposition = content.candidate_disposition
+    observation = disposition.samples[0].observation
+    assert observation is not None
+    hypothesis = disposition.hypothesis.hypothesis
+    status = (
+        "support_sufficient" if disposition.review.support_is_sufficient else "support_insufficient"
+    )
+    run_id = disposition.convergence.investigation_run_id
+    return ExperienceDraft(
+        service_name=source.service_name,
+        data_source_mode=source.data_source_mode,
+        historical_summary=(
+            f"现场事故 {content.incident.reference} 已关闭。"
+            f"开放假设为：{hypothesis.statement}。置信度为 {hypothesis.confidence}，"
+            f"独立审查判断为 {status}。"
+            f"历史处置后的订单探针记录了 {len(disposition.samples)} 次成功采样。"
+            f"原复盘保留了 {len(hypothesis.unresolved_questions)} 个未解问题。"
+            "这些事实尚未经过经验审核。"
+        ),
+        fault_tags=("open_hypothesis",),
+        preconditions=(
+            f"适用服务仅为 {source.service_name}",
+            "适用环境仅为隔离本地 Docker Compose 演练环境",
+            "调查材料来源模式为 live，应用前须核对原复盘的未解问题与反证",
+        ),
+        evidence_refs=tuple(
+            ExperienceEvidenceReference(
+                evidence_item_id=uuid5(run_id, f"report-evidence:{item.evidence_id}"),
+                evidence_id=item.evidence_id,
+                content_hash=item.content_sha256,
+                kind=item.kind,
+                relations=(item.relation,),
+            )
+            for item in disposition.evidence
+        ),
+        sample_ids=tuple(
+            uuid5(sample.attempt_id, f"recovery-sample:{sample.sequence}")
+            for sample in disposition.samples
+        ),
+        hypothesis_status=status,
+        verifier_name=observation.source,
     )

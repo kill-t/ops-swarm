@@ -59,6 +59,10 @@ function formatTime(value: string): string {
             <span v-else>{{ event.to_status }}</span>
             <span>{{ event.actor_id ?? event.actor_type }}</span>
           </div>
+          <details>
+            <summary>事件载荷 · v{{ event.incident_version }}</summary>
+            <pre>{{ JSON.stringify(event.payload, null, 2) }}</pre>
+          </details>
         </div>
       </li>
     </ol>

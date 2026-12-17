@@ -33,14 +33,14 @@ async function signIn(): Promise<void> {
 </script>
 
 <template>
-  <section aria-label="可信操作者">
+  <section class="session" aria-label="可信操作者">
     <div v-if="operatorIdentity">
       {{ operatorIdentity.subject_id }} · {{ operatorIdentity.role }}
       <button type="button" @click="clearOperatorSession">退出</button>
     </div>
     <form v-else @submit.prevent="signIn">
-      <label>操作者凭据 <input v-model="token" type="password" autocomplete="off" required /></label>
-      <button :disabled="loading" type="submit">验证身份</button>
+      <label><span>操作者凭据</span><input placeholder="输入操作者凭据" v-model="token" type="password" autocomplete="off" required /></label>
+      <button :disabled="loading" type="submit">{{ loading ? "验证中…" : "验证身份" }}</button>
     </form>
     <p v-if="error" role="alert">{{ error }}</p>
   </section>

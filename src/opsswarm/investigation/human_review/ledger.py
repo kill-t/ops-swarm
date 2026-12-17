@@ -13,6 +13,7 @@ from opsswarm.investigation.budget.model_contracts import ReportedModelUsage
 from opsswarm.investigation.budget.policy import CallBudgetExceeded, remaining_time
 from opsswarm.investigation.budget.queries import read_budget_snapshot
 from opsswarm.investigation.budget.tables import CallReservationRow
+from opsswarm.investigation.budget.usage_persistence import save_reported_usage_details
 from opsswarm.investigation.human_prepare.builder import diagnose_preparation
 from opsswarm.investigation.human_review.contracts import HumanReviewClaim, HumanReviewError
 from opsswarm.investigation.human_review.job_store import (
@@ -199,6 +200,7 @@ class HumanReviewLedger:
             else:
                 call.status, call.finished_at, call.error_code = status, self._now(), error_code
                 call.model_usage, call.call_result = usage_data, data
+                await save_reported_usage_details(session, call.id, usage)
             await session.flush()
             _require_lease(job, claim.lease_token, self._now())
             if accepted:

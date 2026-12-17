@@ -5,13 +5,13 @@ from contextlib import suppress
 
 from opsswarm.execution.release_jobs.client import DispatchClientError, ReleaseDispatchClient
 from opsswarm.execution.release_jobs.contracts import ExecutionJobError
-from opsswarm.execution.release_jobs.job_store import ReleaseExecutionJobStore
+from opsswarm.execution.release_jobs.dispatch_store import ReleaseExecutionDispatchStore
 from opsswarm.identity.models import OperatorAccessError
 
 
 class ReleaseExecutionWorker:
     def __init__(
-        self, store: ReleaseExecutionJobStore, *, client: ReleaseDispatchClient, worker_id: str
+        self, store: ReleaseExecutionDispatchStore, *, client: ReleaseDispatchClient, worker_id: str
     ) -> None:
         self._store, self._client, self._worker_id = store, client, worker_id
 

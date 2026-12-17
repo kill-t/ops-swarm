@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from typing import Literal
 from uuid import UUID, uuid5
 
 from sqlalchemy import String, and_, exists, not_, or_, select
@@ -15,7 +16,18 @@ from opsswarm.investigation.errors import (
     WorkItemLeaseLost,
     WorkItemNotFound,
 )
-from opsswarm.investigation.handoff.contracts import TerminalHandoffRecord
+from opsswarm.investigation.handoff.contracts import (
+    BUDGET_HANDOFF_VERSION,
+    INSUFFICIENT_EVIDENCE_HANDOFF,
+    SYNTHESIS_INPUT_HANDOFF_VERSION,
+    SynthesisInputRejection,
+    TerminalHandoffRecord,
+)
+from opsswarm.investigation.handoff.insufficient import validate_insufficient_source
+from opsswarm.investigation.handoff.review_budget import (
+    validate_review_budget_source,
+    validate_synthesis_input_source,
+)
 from opsswarm.investigation.handoff.tables import InvestigationTerminalHandoffRow
 from opsswarm.investigation.persistence.attempt_settlement import finalize_attempt
 from opsswarm.investigation.persistence.lease import normalized_now, require_lease
@@ -27,12 +39,14 @@ from opsswarm.investigation.persistence.tables import (
 from opsswarm.investigation.review_routing.contracts import ReviewRoutingRecord
 from opsswarm.investigation.review_routing.persistence import validated_review_routing
 from opsswarm.investigation.review_routing.tables import InvestigationHypothesisReviewRouteRow
+from opsswarm.investigation.synthesis.abstention import InsufficientEvidence
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 from opsswarm.investigation.tasks.events import append_task_event
 from opsswarm.investigation.tasks.tables import AgentTaskRow, InvestigationRoundRow
 from opsswarm.investigation.workflow_versions import (
-    CURRENT_DYNAMIC_GRAPH_VERSIONS,
+    DynamicStage,
     is_supported_dynamic_source,
+    supports_stage,
 )
 
 
@@ -41,14 +55,22 @@ def waiting_status(destination: str) -> str:
 
 
 async def terminal_source(
-    session: AsyncSession, run: InvestigationRunRow, route_id: UUID, source_sha256: str
+    session: AsyncSession,
+    run: InvestigationRunRow,
+    route_id: UUID,
+    source_sha256: str,
+    *,
+    unreviewed_round_id: UUID | None = None,
+    unreviewed_hypothesis_id: UUID | None = None,
+    synthesis_input_rejection: SynthesisInputRejection | None = None,
+    handoff_at: datetime | None = None,
 ) -> ReviewRoutingRecord:
     """终端必须覆盖最高实际轮次，不能把中间补查或未完成工作交出。"""
 
     row = await session.get(InvestigationHypothesisReviewRouteRow, route_id)
     if (
         run.workflow_version != "v3"
-        or run.graph_version not in CURRENT_DYNAMIC_GRAPH_VERSIONS
+        or not supports_stage(run.graph_version, DynamicStage.THIRD_ROUND_ROUTING)
         or not is_supported_dynamic_source(
             run.graph_version, run.data_source_mode, run.evidence_policy_version
         )
@@ -308,10 +330,15 @@ async def terminal_source(
         )
         .limit(1)
     )
+    budget_blocked = unreviewed_round_id is not None
     if (
-        route.decision.route == "follow_up"
-        or not rounds
-        or rounds[-1].id != route.round_id
+        not rounds
+        or rounds[-1].id != (unreviewed_round_id or route.round_id)
+        or budget_blocked
+        != (unreviewed_hypothesis_id is not None or synthesis_input_rejection is not None)
+        or (unreviewed_hypothesis_id is not None and synthesis_input_rejection is not None)
+        or (budget_blocked and handoff_at is None)
+        or (not budget_blocked and route.decision.route == "follow_up")
         or any(item.status != "completed" for item in rounds)
         or unfinished is not None
         or reserved is not None
@@ -319,7 +346,56 @@ async def terminal_source(
         raise TaskFactConflict(
             "handoff_not_terminal", "只有无未完成工作和在途调用的最高轮终端可交接"
         )
+    if unreviewed_hypothesis_id is not None:
+        assert handoff_at is not None
+        await validate_review_budget_source(
+            session,
+            run,
+            route,
+            rounds[-1],
+            unreviewed_hypothesis_id,
+            handoff_at,
+        )
+    if synthesis_input_rejection is not None:
+        assert handoff_at is not None
+        await validate_synthesis_input_source(
+            session, run, route, rounds[-1], synthesis_input_rejection, handoff_at
+        )
     return route
+
+
+async def _handoff_source(
+    session: AsyncSession,
+    run: InvestigationRunRow,
+    route_id: UUID | None,
+    source_hash: str,
+    *,
+    round_id: UUID | None,
+    hypothesis_id: UUID | None,
+    rejection: SynthesisInputRejection | None,
+    insufficient: InsufficientEvidence | None,
+    now: datetime,
+) -> tuple[Literal["await_human", "candidate_evaluation"], datetime]:
+    if insufficient is not None:
+        if route_id is not None or round_id is None or hypothesis_id is not None or rejection:
+            raise TaskFactConflict("handoff_source_invalid", "证据不足交接来源字段不一致")
+        await validate_insufficient_source(session, run, round_id, source_hash, insufficient, now)
+        return "await_human", now
+    if route_id is None:
+        raise TaskFactConflict("handoff_source_invalid", "交接缺少审查路由")
+    route = await terminal_source(
+        session,
+        run,
+        route_id,
+        source_hash,
+        unreviewed_round_id=round_id,
+        unreviewed_hypothesis_id=hypothesis_id,
+        synthesis_input_rejection=rejection,
+        handoff_at=now,
+    )
+    destination = "await_human" if round_id is not None else route.decision.route
+    assert destination != "follow_up"
+    return destination, route.created_at
 
 
 async def validated_handoff(
@@ -336,7 +412,17 @@ async def validated_handoff(
     )
     if run is None or parent is None or work is None:
         raise TaskFactConflict("handoff_integrity_violation", "交接所属运行、任务或尝试不存在")
-    route = await terminal_source(session, run, record.source_review_route_id, record.source_sha256)
+    destination, source_time = await _handoff_source(
+        session,
+        run,
+        record.source_review_route_id,
+        record.source_sha256,
+        round_id=record.unreviewed_round_id,
+        hypothesis_id=record.unreviewed_hypothesis_id,
+        rejection=record.synthesis_input_rejection,
+        insufficient=record.insufficient_evidence,
+        now=record.created_at,
+    )
     from opsswarm.investigation.human_wait.validation import validated_wait_events
 
     events = (
@@ -354,8 +440,8 @@ async def validated_handoff(
         expected_status, expected_completion = "settled", settlement.created_at
     if (
         record.id != uuid5(run.id, "terminal-handoff:v1")
-        or record.destination != route.decision.route
-        or record.created_at < route.created_at
+        or record.destination != destination
+        or record.created_at < source_time
         or parent.investigation_run_id != run.id
         or parent.work_item_id != work.id
         or parent.status != "handed_off"
@@ -404,12 +490,22 @@ class TerminalHandoffStore:
         work_item_id: UUID,
         *,
         lease_token: UUID,
-        source_review_route_id: UUID,
+        source_review_route_id: UUID | None,
         source_sha256: str,
         model_name: str,
         usage: ModelUsageTelemetry,
         clock: Callable[[], datetime],
+        unreviewed_round_id: UUID | None = None,
+        unreviewed_hypothesis_id: UUID | None = None,
+        synthesis_input_rejection: SynthesisInputRejection | None = None,
+        insufficient_evidence: InsufficientEvidence | None = None,
     ) -> TerminalHandoffRecord:
+        rejection = (
+            synthesis_input_rejection.model_dump(mode="json") if synthesis_input_rejection else None
+        )
+        insufficient = (
+            insufficient_evidence.model_dump(mode="json") if insufficient_evidence else None
+        )
         async with self._factory() as session, session.begin():
             work = await session.scalar(
                 select(WorkItemRow).where(WorkItemRow.id == work_item_id).with_for_update()
@@ -438,6 +534,10 @@ class TerminalHandoffStore:
                     or existing.investigation_attempt_id != parent.id
                     or existing.source_review_route_id != source_review_route_id
                     or existing.source_sha256 != source_sha256
+                    or existing.unreviewed_round_id != unreviewed_round_id
+                    or existing.unreviewed_hypothesis_id != unreviewed_hypothesis_id
+                    or existing.synthesis_input_rejection != rejection
+                    or existing.insufficient_evidence != insufficient
                     or parent.model_name != model_name.strip()
                     or any(
                         getattr(parent, name) != value for name, value in usage.model_dump().items()
@@ -460,20 +560,41 @@ class TerminalHandoffStore:
                 or incident.status != "investigating"
             ):
                 raise WorkItemLeaseLost(work.id)
-            route = await terminal_source(session, run, source_review_route_id, source_sha256)
+            destination, source_time = await _handoff_source(
+                session,
+                run,
+                source_review_route_id,
+                source_sha256,
+                round_id=unreviewed_round_id,
+                hypothesis_id=unreviewed_hypothesis_id,
+                rejection=synthesis_input_rejection,
+                insufficient=insufficient_evidence,
+                now=normalized_now(clock),
+            )
             now = normalized_now(clock)
             require_lease(work, lease_token, now)
-            if now < route.created_at:
+            if now < source_time:
                 raise TaskFactConflict("handoff_source_invalid", "交接不能早于来源路由")
+            version = "terminal-handoff-v1"
+            if insufficient_evidence is not None:
+                version = INSUFFICIENT_EVIDENCE_HANDOFF
+            elif synthesis_input_rejection is not None:
+                version = SYNTHESIS_INPUT_HANDOFF_VERSION
+            elif unreviewed_hypothesis_id is not None:
+                version = BUDGET_HANDOFF_VERSION
             row = InvestigationTerminalHandoffRow(
                 id=uuid5(run.id, "terminal-handoff:v1"),
                 investigation_run_id=run.id,
                 investigation_attempt_id=parent.id,
-                source_review_route_id=route.id,
-                source_sha256=route.content_sha256,
-                version="terminal-handoff-v1",
-                destination=route.decision.route,
+                source_review_route_id=source_review_route_id,
+                source_sha256=source_sha256,
+                version=version,
+                destination=destination,
                 created_at=now,
+                unreviewed_round_id=unreviewed_round_id,
+                unreviewed_hypothesis_id=unreviewed_hypothesis_id,
+                synthesis_input_rejection=rejection,
+                insufficient_evidence=insufficient,
             )
             session.add(row)
             # 原生准入护栏先核对尚未释放的租约；延迟约束核对整笔事务的最终状态。
@@ -491,7 +612,7 @@ class TerminalHandoffStore:
             work.locked_by = work.locked_until = work.lease_token = None
             work.last_error = None
             work.completed_at = work.updated_at = now
-            run.status = waiting_status(route.decision.route)
+            run.status = waiting_status(destination)
             run.model_name = model_name.strip()
             run.last_error = None
             run.updated_at = now

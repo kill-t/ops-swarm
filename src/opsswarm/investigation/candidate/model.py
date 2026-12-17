@@ -5,7 +5,6 @@ import warnings
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from pydantic import ValidationError
 
 from opsswarm.investigation.budget.model_contracts import (
     ModelBudgetPolicy,
@@ -13,6 +12,7 @@ from opsswarm.investigation.budget.model_contracts import (
     ReportedModelUsage,
 )
 from opsswarm.investigation.budget.policy import CallBudgetExceeded
+from opsswarm.investigation.budget.reported_usage import parse_budgeted_usage
 from opsswarm.investigation.candidate.output import CandidateModelResult, CandidateProposal
 
 
@@ -59,22 +59,9 @@ class CandidateModel:
         if not isinstance(response, dict):
             raise ValueError("模型没有返回包含原始消息的结构化结果")
         raw = response.get("raw")
-        supplied = raw.response_metadata.get("token_usage") if isinstance(raw, AIMessage) else None
-        # SDK 可能补齐缺失字段，只有供应商原始三字段齐全才承认报告用量。
-        if isinstance(supplied, dict) and all(
-            supplied.get(key) is not None
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-        ):
-            try:
-                self.usage = ReportedModelUsage.model_validate(
-                    {
-                        "input_tokens": supplied["prompt_tokens"],
-                        "output_tokens": supplied["completion_tokens"],
-                        "total_tokens": supplied["total_tokens"],
-                    }
-                )
-            except ValidationError:
-                raise CallBudgetExceeded("model_usage_invalid") from None
+        self.usage = parse_budgeted_usage(
+            raw.response_metadata.get("token_usage") if isinstance(raw, AIMessage) else None
+        )
         if response.get("parsing_error") is not None:
             raise ValueError("模型结构化输出解析失败")
         proposal = CandidateProposal.model_validate(response.get("parsed"))

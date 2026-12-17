@@ -7,12 +7,18 @@ from contextvars import ContextVar
 from uuid import UUID
 
 from opsswarm.investigation.budget.contracts import CallErrorCode, CallOperation
+from opsswarm.investigation.budget.model_assembly import ModelAssembly
 from opsswarm.investigation.budget.model_contracts import ReportedModelUsage
 from opsswarm.investigation.budget.policy import CallBudgetExceeded
 from opsswarm.investigation.budget.store import CallBudgetStore
 from opsswarm.investigation.context.contracts import ContextManifest
-from opsswarm.investigation.errors import InvestigationDataSourceFailure
+from opsswarm.investigation.errors import InvestigationDataSourceFailure, ReviewOutputRejected
+from opsswarm.investigation.failure_classification import (
+    classify_failure,
+    is_model_response_disconnect,
+)
 from opsswarm.investigation.loop.contracts import AnyModelInput, CallResult, ToolRequest
+from opsswarm.investigation.loop.correction import SpecialistCorrectionRequested
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 
 _AUDITED_SOURCE_ERROR_CODES: dict[str, CallErrorCode] = {
@@ -61,6 +67,7 @@ class BudgetedCallRunner:
         invoke: Callable[[], Awaitable[T]],
         *,
         model_input: AnyModelInput | None = None,
+        model_assembly: ModelAssembly | None = None,
         prompt_version: str | None = None,
         context_manifest: ContextManifest | None = None,
         invocation_index: int = 0,
@@ -77,6 +84,7 @@ class BudgetedCallRunner:
             task_id=scope[0] if scope else None,
             task_attempt_id=scope[1] if scope else None,
             model_input=model_input,
+            model_assembly=model_assembly,
             prompt_version=prompt_version,
             context_manifest=context_manifest,
             invocation_index=invocation_index,
@@ -103,25 +111,34 @@ class BudgetedCallRunner:
             if timer.expired():
                 raise CallBudgetExceeded("run_deadline_exceeded") from None
             raise
-        except asyncio.CancelledError:
-            # 如果进程来不及提交，父尝试收尾仍会将 reserved 记为 unknown。
-            await self._store.settle(
-                self._run_id,
-                grant.record.id,
-                lease_token=self._lease_token,
-                status="unknown",
-                error_code="operation_cancelled",
-                model_usage=usage_reader(),
-                call_result=result_reader(),
-            )
+        except asyncio.CancelledError as cancelled:
+            # 取消结算失败时，父尝试收尾仍可把在途预留记为 unknown。
+            try:
+                await self._store.settle(
+                    self._run_id,
+                    grant.record.id,
+                    lease_token=self._lease_token,
+                    status="unknown",
+                    error_code="operation_cancelled",
+                    model_usage=usage_reader(),
+                    call_result=result_reader(),
+                )
+            except Exception as error:
+                raise cancelled from error
             raise
         except Exception as error:
+            if classify_failure(error).propagate:
+                raise
+            disconnected = model_input is not None and is_model_response_disconnect(error)
+            code: CallErrorCode = (
+                "model_response_disconnected" if disconnected else _audit_error_code(error)
+            )
             await self._store.settle(
                 self._run_id,
                 grant.record.id,
                 lease_token=self._lease_token,
-                status="failed",
-                error_code=_audit_error_code(error),
+                status="unknown" if disconnected else "failed",
+                error_code=code,
                 model_usage=usage_reader(),
                 call_result=result_reader(),
             )
@@ -142,6 +159,10 @@ class BudgetedCallRunner:
 def _audit_error_code(error: Exception) -> CallErrorCode:
     """只允许项目固定的来源错误码进入审计账本。"""
 
+    if isinstance(error, SpecialistCorrectionRequested):
+        return error.reason
+    if isinstance(error, ReviewOutputRejected):
+        return error.code
     if (
         isinstance(error, InvestigationDataSourceFailure)
         and error.error_code in _AUDITED_SOURCE_ERROR_CODES

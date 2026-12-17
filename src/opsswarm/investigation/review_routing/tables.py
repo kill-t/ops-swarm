@@ -72,8 +72,12 @@ class InvestigationHypothesisReviewRouteRow(Base):
             "version = 'review-routing-v1' AND status = 'recorded' AND "
             "COALESCE(decision ->> 'version', '') = version AND "
             "COALESCE(decision ->> 'status', '') = status AND "
-            "COALESCE(decision ->> 'rule_version', '') = "
-            "'deterministic-review-routing-v1' AND "
+            "COALESCE(decision ->> 'rule_version', '') IN "
+            "('deterministic-review-routing-v1', 'deterministic-review-routing-budget-v2') AND "
+            "(COALESCE(decision ->> 'rule_version', '') <> "
+            "'deterministic-review-routing-budget-v2' OR "
+            "(COALESCE(decision ->> 'route', '') = 'await_human' AND "
+            "COALESCE(decision -> 'reason_codes' ? 'follow_up_budget_insufficient', false))) AND "
             "COALESCE(decision ->> 'route', '') IN "
             "('follow_up', 'await_human', 'candidate_evaluation')",
             name="ck_hypothesis_review_routes_contract",

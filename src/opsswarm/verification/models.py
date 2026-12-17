@@ -4,16 +4,6 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from opsswarm.planning import VerificationOperator, VerificationRule
-
-SUPPORTED_VERIFICATION_SIGNALS = frozenset(
-    {
-        "http_5xx_ratio",
-        "database_pool_saturation",
-        "redis_unavailable_ratio",
-    }
-)
-
 
 class VerificationStatus(StrEnum):
     """一次恢复验证运行的持久生命周期。"""
@@ -45,14 +35,6 @@ class StrictVerificationModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
 
 
-class VerificationObservation(StrictVerificationModel):
-    """固定只读探针返回的有限数值。"""
-
-    signal: str = Field(min_length=1, max_length=100)
-    value: float = Field(ge=0, le=1, allow_inf_nan=False)
-    http_status: int = Field(ge=100, le=599)
-
-
 class VerificationFailure(StrictVerificationModel):
     """无法取得可信样本时保存的脱敏失败。"""
 
@@ -66,20 +48,3 @@ class VerificationWorkItemError(StrictVerificationModel):
 
     error_code: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9_]+$")
     message: str = Field(min_length=1, max_length=500)
-
-
-def sample_status(
-    rule: VerificationRule,
-    observation: VerificationObservation,
-) -> VerificationSampleStatus:
-    """只判断白名单信号中已冻结的小于阈值规则。"""
-
-    if rule.signal not in SUPPORTED_VERIFICATION_SIGNALS:
-        raise ValueError("验证规则使用了不支持的信号")
-    if rule.operator is not VerificationOperator.LESS_THAN:
-        raise ValueError("验证规则只支持 less_than")
-    if observation.signal != rule.signal:
-        raise ValueError("探针信号与计划验证规则不一致")
-    if observation.value < rule.threshold:
-        return VerificationSampleStatus.PASSED
-    return VerificationSampleStatus.FAILED

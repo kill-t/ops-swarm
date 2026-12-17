@@ -36,8 +36,7 @@ export interface IncidentReportTimelineEntry {
   occurred_at: string;
 }
 
-export interface IncidentReportContent {
-  schema_version: "incident-report.v1";
+interface ReportSnapshot {
   generated_at: string;
   generated_by_id: string;
   incident: IncidentReportIncident;
@@ -45,11 +44,33 @@ export interface IncidentReportContent {
   timeline: IncidentReportTimelineEntry[];
 }
 
+export interface ReportCandidateDisposition {
+  hypothesis: {
+    hypothesis: { statement: string; confidence: number; unresolved_questions: string[] };
+  };
+  review: { support_is_sufficient: boolean; rationale: string };
+  evidence: { evidence_id: string; relation: "supports" | "refutes" | "context" }[];
+  plan_summary: string;
+  action_type: string;
+  risk_level: string;
+  approved_by_id: string;
+  verification_version: number;
+  operation_id: string;
+  executed_at: string;
+  samples: { sequence: number; observation: { http_status: number } | null }[];
+}
+
+export type IncidentReportContent = ReportSnapshot &
+  (
+    | { schema_version: "incident-report.v1" }
+    | { schema_version: "incident-report.v2"; candidate_disposition: ReportCandidateDisposition }
+  );
+
 export interface IncidentReport {
   id: string;
   incident_id: string;
   incident_version: number;
-  schema_version: "incident-report.v1";
+  schema_version: IncidentReportContent["schema_version"];
   content_hash: string;
   content: IncidentReportContent;
   created_at: string;
@@ -57,7 +78,7 @@ export interface IncidentReport {
 
 export interface CreateIncidentReportInput {
   expected_incident_version: number;
-  actor_id: string;
+  actor_id?: string;
 }
 
 export interface CreateIncidentReportResponse {

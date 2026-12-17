@@ -9,7 +9,27 @@ from uuid import UUID
 from pydantic import Field, model_validator
 
 from opsswarm.investigation.budget.model_contracts import ModelAllocation
+from opsswarm.investigation.context.deployment_evidence_view import (
+    REVIEW_EVIDENCE_PROMPT,
+    REVIEW_EVIDENCE_READ_SCOPE_PROMPT,
+    SYNTHESIS_EVIDENCE_PROMPT,
+    ReviewEvidencePromptVersion,
+)
+from opsswarm.investigation.context.review_policy import (
+    REVIEW_CLAIM_CITATIONS,
+    REVIEW_SUMMARY_FACTS,
+    ReviewClaimCitationsVersion,
+    ReviewSummaryFactsVersion,
+)
+from opsswarm.investigation.context.summary_policy import (
+    PROJECTION_PROMPTS,
+    SUMMARY_INPUT_POLICY,
+    ProjectionPromptVersion,
+)
+from opsswarm.investigation.coordination.contracts import CoordinationPromptVersion
 from opsswarm.investigation.loop.contracts import AnyModelInput
+from opsswarm.investigation.loop.prompts import PreviewGainPolicy
+from opsswarm.investigation.loop.repetition import RepeatReadNotice
 from opsswarm.investigation.models import (
     EvidenceKind,
     EvidenceObservation,
@@ -65,7 +85,15 @@ class ContextMaterial(TaskModel):
 
 class ContextManifest(TaskModel):
     version: (
-        ContextPolicyVersion | Literal["coordination-context-v1", "coordination-experience-v1"]
+        ContextPolicyVersion
+        | Literal[
+            "coordination-context-v1",
+            "coordination-experience-v1",
+            "evidence-history-preview-v1",
+            "evidence-history-dedup-v2",
+            "evidence-page-context-v1",
+            "summary-projection-v1",
+        ]
     ) = CONTEXT_POLICY_VERSION
     investigation_run_id: UUID
     task_id: UUID | None
@@ -82,36 +110,157 @@ class ContextManifest(TaskModel):
         "independent-third-round-review-v1",
     ] = "fixed-roles-v1"
     workflow_version: Literal["v2", "v3"] = "v2"
-    prompt_version: Literal[
-        "fixed-task-context-v1",
-        "evidence-read-v1",
-        "summary-context-v1",
-        "runbook-read-v1",
-        "coordination-plan-v1",
-        "coordination-experience-plan-v1",
-        "open-hypothesis-synthesis-v1",
-        "follow-up-open-hypothesis-synthesis-v1",
-        "third-round-open-hypothesis-synthesis-v1",
-        "open-hypothesis-review-v1",
-        "follow-up-open-hypothesis-review-v1",
-        "third-round-open-hypothesis-review-v1",
-    ] = CONTEXT_PROMPT_VERSION
+    prompt_version: (
+        ProjectionPromptVersion
+        | ReviewEvidencePromptVersion
+        | ReviewSummaryFactsVersion
+        | ReviewClaimCitationsVersion
+        | CoordinationPromptVersion
+        | Literal[
+            "fixed-task-context-v1",
+            "evidence-read-v1",
+            "summary-context-v1",
+            "runbook-read-v1",
+            "evidence-history-preview-v1",
+            "evidence-history-dedup-v2",
+            "evidence-page-v1",
+            "open-hypothesis-synthesis-v1",
+            "synthesis-outcome-prompt-v1",
+            "follow-up-open-hypothesis-synthesis-v1",
+            "third-round-open-hypothesis-synthesis-v1",
+            "open-hypothesis-review-v1",
+            "follow-up-open-hypothesis-review-v1",
+            "third-round-open-hypothesis-review-v1",
+        ]
+    ) = CONTEXT_PROMPT_VERSION
     evidence_policy_version: EvidencePolicyVersion
     materials: tuple[ContextMaterial, ...] = Field(min_length=2, max_length=11)
     tool_names: tuple[str, ...] = Field(default=(), max_length=2)
-    trimming: tuple[str, ...] = Field(default=(), max_length=0)
+    trimming: tuple[str, ...] = Field(default=(), max_length=6)
+    repeat_read_notice: RepeatReadNotice | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    preview_gain_policy: PreviewGainPolicy | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     allocation: ModelAllocation
 
     @model_validator(mode="after")
     def validate_strategy(self) -> Self:
+        if self.preview_gain_policy is not None and (
+            self.version not in ("evidence-history-dedup-v2", "evidence-page-context-v1")
+            or self.tool_names != ("read_evidence",)
+        ):
+            raise ValueError("预览收益回退只适用于现场全文读取历史")
+        notice = self.repeat_read_notice
+        if notice is not None and (
+            self.version not in ("evidence-history-dedup-v2", "evidence-page-context-v1")
+            or self.tool_names
+            != (("read_evidence",) if notice.offset is None else ("read_evidence_page",))
+            or not any(
+                item.kind == "task_evidence" and notice.evidence_id in item.evidence_ids
+                for item in self.materials
+            )
+        ):
+            raise ValueError("重复读取提醒必须绑定当前专业证据和工具")
+        if self.version == SUMMARY_INPUT_POLICY:
+            synthesis = self.role == "synthesis"
+            kinds = tuple(item.kind for item in self.materials)
+            expected_prompt: str | None = PROJECTION_PROMPTS.get(self.role_version)
+            if (self.role_version, self.prompt_version) in (
+                ("independent-review-v1", REVIEW_EVIDENCE_PROMPT),
+                ("independent-review-v1", REVIEW_EVIDENCE_READ_SCOPE_PROMPT),
+                ("dynamic-synthesis-v1", SYNTHESIS_EVIDENCE_PROMPT),
+            ):
+                expected_prompt = self.prompt_version
+            if (
+                synthesis
+                and expected_prompt
+                and self.prompt_version == "synthesis-outcome-prompt-v1"
+            ):
+                expected_prompt = self.prompt_version
+            if (
+                not synthesis
+                and expected_prompt
+                and self.prompt_version
+                in (
+                    REVIEW_SUMMARY_FACTS,
+                    REVIEW_CLAIM_CITATIONS,
+                )
+            ):
+                expected_prompt = self.prompt_version
+            if (
+                self.workflow_version != "v3"
+                or self.role not in ("synthesis", "reviewer")
+                or self.task_id is not None
+                or self.evidence_policy_version != "task-evidence-live-dynamic-mcp-v1"
+                or self.prompt_version != expected_prompt
+                or synthesis != self.role_version.startswith("dynamic-")
+                or self.allocation.prompt_version != self.prompt_version
+                or self.tool_names
+                or self.trimming
+                or not 4 <= len(kinds) - (not synthesis) <= 10
+                or (synthesis and "open_hypothesis" in kinds)
+                or (
+                    not synthesis
+                    and (kinds.count("open_hypothesis") != 1 or kinds[-1] != "open_hypothesis")
+                )
+            ):
+                raise ValueError("根摘要投影与现场角色、材料或提示不匹配")
+            return self
+        if self.version == "evidence-page-context-v1":
+            if (
+                self.workflow_version != "v3"
+                or self.role not in ("log", "metric", "change")
+                or self.role_version != "fixed-roles-v1"
+                or self.task_id is None
+                or self.prompt_version != "evidence-page-v1"
+                or self.evidence_policy_version != "task-evidence-live-dynamic-mcp-v1"
+                or self.tool_names not in (("read_evidence",), ("read_evidence_page",))
+                or tuple(item.kind for item in self.materials)
+                != ("incident_input", "task_assignment", "task_evidence")
+                or len(set(self.trimming)) != len(self.trimming)
+            ):
+                raise ValueError("分页上下文与现场专业材料不匹配")
+            return self
+        if self.version in ("evidence-history-preview-v1", "evidence-history-dedup-v2"):
+            if (
+                self.workflow_version != "v3"
+                or self.role not in ("log", "metric", "change")
+                or self.role_version != "fixed-roles-v1"
+                or self.task_id is None
+                or self.prompt_version != self.version
+                or self.evidence_policy_version != "task-evidence-live-dynamic-mcp-v1"
+                or self.tool_names != ("read_evidence",)
+                or tuple(item.kind for item in self.materials)
+                != ("incident_input", "task_assignment", "task_evidence")
+                or len(set(self.trimming)) != len(self.trimming)
+            ):
+                raise ValueError("历史预览策略与现场专业材料不匹配")
+            return self
+        if self.trimming:
+            raise ValueError("旧上下文策略不能保存历史预览记录")
         if self.role == "coordinator":
+            if self.prompt_version in (
+                "coordination-role-key-plan-v1",
+                "coordination-experience-role-key-v1",
+            ) and (
+                self.workflow_version != "v3"
+                or self.evidence_policy_version != "task-evidence-live-dynamic-mcp-v1"
+                or self.allocation.prompt_version != self.prompt_version
+            ):
+                raise ValueError("任务键提示版本必须绑定现场协调调用")
             if self.version == "coordination-experience-v1":
                 kinds = tuple(item.kind for item in self.materials)
                 if (
                     self.workflow_version != "v3"
                     or self.task_id is not None
                     or self.role_version != "dynamic-coordinator-experience-v1"
-                    or self.prompt_version != "coordination-experience-plan-v1"
+                    or self.prompt_version
+                    not in (
+                        "coordination-experience-plan-v1",
+                        "coordination-experience-role-key-v1",
+                    )
                     or self.evidence_policy_version
                     not in ("task-evidence-v1", "task-evidence-live-dynamic-mcp-v1")
                     or self.tool_names
@@ -128,7 +277,8 @@ class ContextManifest(TaskModel):
                 self.version != "coordination-context-v1"
                 or self.task_id is not None
                 or self.role_version != "dynamic-coordinator-v1"
-                or self.prompt_version != "coordination-plan-v1"
+                or self.prompt_version
+                not in ("coordination-plan-v1", "coordination-role-key-plan-v1")
                 or self.evidence_policy_version
                 not in ("task-evidence-v1", "task-evidence-live-dynamic-mcp-v1")
                 or (
@@ -157,6 +307,17 @@ class ContextManifest(TaskModel):
                     "third-round-open-hypothesis-synthesis-v1",
                 ),
             )
+            if (
+                self.prompt_version == "synthesis-outcome-prompt-v1"
+                and self.evidence_policy_version == "task-evidence-live-dynamic-mcp-v1"
+                and self.role_version
+                in (
+                    "dynamic-synthesis-v1",
+                    "dynamic-follow-up-synthesis-v1",
+                    "dynamic-third-round-synthesis-v1",
+                )
+            ):
+                synthesis_version = True
             if (
                 self.version != "summary-context-v1"
                 or self.task_id is not None
@@ -274,3 +435,10 @@ class ContextSources:
     round_number: int | None = None
     open_hypothesis: OpenHypothesisRecord | None = None
     source_synthesis_manifest: ContextManifest | None = None
+    evidence_history_policy: str | None = None
+    evidence_read_policy: str | None = None
+    summary_input_policy: str | None = None
+    synthesis_outcome_policy: str | None = None
+    follow_up_scope_policy: str | None = None
+    review_evidence_policy: str | None = None
+    repeat_read_hint_policy: str | None = None

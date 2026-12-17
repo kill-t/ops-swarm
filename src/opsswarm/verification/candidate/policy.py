@@ -1,6 +1,7 @@
 """无网络与持久化依赖的候选恢复判定规则。"""
 
 from datetime import datetime
+from uuid import UUID
 
 from pydantic import TypeAdapter
 
@@ -8,7 +9,9 @@ from opsswarm.verification.candidate.contracts import (
     POLICY_VERSION,
     ProbeObservation,
     RecoveryError,
+    RecoveryJobRecord,
     RecoveryOutcome,
+    RecoveryResultContent,
     RecoverySampleRecord,
     UtcTime,
 )
@@ -74,4 +77,27 @@ def classify(
     return "recovered", "business_probe_passed"
 
 
-__all__ = ["POLICY_VERSION", "classify", "validate_observation"]
+def build_recovery_result(
+    record: RecoveryJobRecord,
+    execution_outcome: str,
+    samples: tuple[RecoverySampleRecord, ...],
+    *,
+    attempt_id: UUID | None,
+    now: datetime,
+    exhausted: bool = False,
+) -> RecoveryResultContent:
+    """生成采样结算与历史复核使用的同一份结论。"""
+    outcome, reason = classify(execution_outcome, samples, exhausted=exhausted)
+    return RecoveryResultContent(
+        execution_job_id=record.id,
+        execution_result_sha256=record.execution_result_sha256,
+        operation_id=record.operation_id,
+        outcome=outcome,
+        attempt_id=attempt_id,
+        reason_code=reason,
+        created_at=now,
+        parent_advanced=False,
+    )
+
+
+__all__ = ["POLICY_VERSION", "build_recovery_result", "classify", "validate_observation"]

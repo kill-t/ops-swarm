@@ -17,6 +17,7 @@ from opsswarm.investigation.persistence.lease import active_investigation_transa
 from opsswarm.investigation.persistence.source_validation import reuse_validated_source
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.investigation.review.contracts import (
+    FOLLOW_UP_SCOPE_POLICY,
     HypothesisReview,
     HypothesisReviewProposal,
     HypothesisReviewRecord,
@@ -29,8 +30,8 @@ from opsswarm.investigation.synthesis.tables import InvestigationOpenHypothesisR
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 from opsswarm.investigation.tasks.tables import InvestigationRoundRow
 from opsswarm.investigation.workflow_versions import (
-    DYNAMIC_REVIEW_GRAPH_VERSIONS,
-    DYNAMIC_THIRD_ROUND_REVIEW_GRAPH_VERSIONS,
+    DynamicStage,
+    supports_stage,
 )
 
 
@@ -56,7 +57,7 @@ async def validated_review_call(
     if (
         row is None
         or run.workflow_version != "v3"
-        or run.graph_version not in DYNAMIC_REVIEW_GRAPH_VERSIONS
+        or not supports_stage(run.graph_version, DynamicStage.REVIEW)
         or row.operation != CallOperation.REVIEW.value
         or row.kind != "model"
         or row.status != "succeeded"
@@ -71,7 +72,7 @@ async def validated_review_call(
         or (expected_round_number is not None and row.invocation_index != expected_round_number - 1)
         or (
             row.invocation_index == 2
-            and run.graph_version not in DYNAMIC_THIRD_ROUND_REVIEW_GRAPH_VERSIONS
+            and not supports_stage(run.graph_version, DynamicStage.THIRD_ROUND_REVIEW)
         )
     ):
         raise TaskFactConflict("hypothesis_review_call_invalid", "独立审查缺少有效的成功模型调用")
@@ -98,6 +99,8 @@ async def validated_review_call(
         or row.context_manifest != manifest.model_dump(mode="json")
         or row.model_allocation != manifest.allocation.model_dump(mode="json")
         or row.call_result != result.model_dump(mode="json")
+        or (result.follow_up_intents is not None)
+        != (run.follow_up_scope_policy == FOLLOW_UP_SCOPE_POLICY)
     ):
         raise TaskFactConflict(
             "hypothesis_review_call_invalid", "独立审查调用 JSON 与规范内容不一致"
@@ -128,7 +131,7 @@ async def validated_hypothesis_review(
         )
     )
     if round_number not in (1, 2, 3) or (
-        round_number == 3 and run.graph_version not in DYNAMIC_THIRD_ROUND_REVIEW_GRAPH_VERSIONS
+        round_number == 3 and not supports_stage(run.graph_version, DynamicStage.THIRD_ROUND_REVIEW)
     ):
         raise TaskFactConflict("hypothesis_review_source_invalid", "独立审查轮次不受支持")
     successful_call_ids = tuple(
@@ -229,7 +232,7 @@ class HypothesisReviewStore:
             )
             if round_number not in (1, 2, 3) or (
                 round_number == 3
-                and run.graph_version not in DYNAMIC_THIRD_ROUND_REVIEW_GRAPH_VERSIONS
+                and not supports_stage(run.graph_version, DynamicStage.THIRD_ROUND_REVIEW)
             ):
                 raise TaskFactConflict("hypothesis_review_source_invalid", "独立审查轮次不受支持")
             _, called, manifest = await validated_review_call(

@@ -1,20 +1,53 @@
 <script setup lang="ts">
-import { onScopeDispose, ref, shallowRef } from "vue";
-import { requestJson } from "../services/api";
+import { computed, ref, shallowRef } from "vue";
 import type { Command } from "../services/collaboration";
 import { useCollaborationPanel, type ConditionAnswer } from "../stores/collaboration-panel";
+import DispositionReadback from "./DispositionReadback.vue";
+import CollaborationTasks from "./CollaborationTasks.vue";
+import ReviewEvidenceReads from "./ReviewEvidenceReads.vue";
 
-const props = defineProps<{ incidentId: string; version: number; cursor: number }>();
+import type { TaskEvidenceReference } from "../types/workroom";
+const props = defineProps<{
+  incidentId: string; version: number; cursor: number;
+  disposition?: boolean;
+  evidenceReference?: TaskEvidenceReference & { run: string };
+}>();
+const emit = defineEmits<{
+  locateEvidence: [run: string, reference: TaskEvidenceReference];
+  clearEvidenceReference: [];
+}>();
 const { panel, loading, error, commands, sending, notice, refresh, submit } = useCollaborationPanel(
   () => ({ id: props.incidentId, version: props.version, cursor: props.cursor }),
 );
+const runId = computed(() => panel.value?.runPath.split("/").at(-1));
+const reference = computed(() =>
+  props.evidenceReference?.run === runId.value ? props.evidenceReference : undefined,
+);
+function locate(reference: TaskEvidenceReference): void {
+  if (runId.value) emit("locateEvidence", runId.value, reference);
+}
+
 const active = shallowRef<Command | null>(null);
+function belongsToPane(command: Command): boolean {
+  return props.disposition ? command.section === "disposition" : command.section !== "disposition";
+}
+
+const visibleCommands = computed(() => commands.value.filter(belongsToPane));
+const roleByPermission: Readonly<Record<string, string>> = {
+  manage_incident: "工程师", plan_action: "工程师", request_approval: "工程师",
+  decide_approval: "审批者", verify_action: "具有核验权限的工程师或执行者", execute_action: "执行者",
+};
+const nextRoles = computed(() => [...new Set(
+  (panel.value?.commands ?? []).filter(belongsToPane)
+    .map(command => roleByPermission[command.permission]).filter(Boolean),
+)]);
+
+const activeCommand = computed(() =>
+  active.value && visibleCommands.value.includes(active.value) ? active.value : null,
+);
 const reason = ref("");
 const confirmed = ref(false);
 const answers = ref<ConditionAnswer[]>([]);
-const evidence = ref<{ evidence_id: string; source: string; summary: string; observed_at: string }[]>([]);
-const evidenceMessage = ref("");
-let evidenceReader: AbortController | undefined;
 
 function select(command: Command): void {
   active.value = command;
@@ -26,104 +59,103 @@ function select(command: Command): void {
 }
 
 async function confirmCommand(): Promise<void> {
-  if (active.value && await submit(active.value, reason.value.trim(), answers.value, confirmed.value)) {
+  if (activeCommand.value && await submit(activeCommand.value, reason.value.trim(), answers.value, confirmed.value)) {
     active.value = null;
     reason.value = "";
   }
 }
-
-async function showEvidence(taskId: string): Promise<void> {
-  if (!panel.value) return;
-  evidenceReader?.abort();
-  const controller = new AbortController();
-  evidenceReader = controller;
-  evidence.value = [];
-  evidenceMessage.value = "正在读取任务证据";
-  try {
-    const result = await requestJson<{ snapshot: { evidence: typeof evidence.value } } | null>(
-      panel.value.runPath + "/collaboration/tasks/" + encodeURIComponent(taskId) + "/evidence",
-      { signal: controller.signal },
-    );
-    if (!controller.signal.aborted) {
-      evidence.value = result?.snapshot.evidence ?? [];
-      evidenceMessage.value = evidence.value.length ? "" : "该任务暂无证据";
-    }
-  } catch (cause) {
-    if (!controller.signal.aborted) evidenceMessage.value = cause instanceof Error ? cause.message : "证据读取失败";
-  }
-}
-
-onScopeDispose(() => evidenceReader?.abort());
 </script>
 
 <template>
   <section class="trusted-collaboration" aria-label="多 Agent 可信协作台">
     <header>
-      <h2>多 Agent 可信协作台</h2>
+      <h2>{{ disposition ? "处置与验证" : "多 Agent 可信协作台" }}</h2>
       <button type="button" :disabled="loading || sending" @click="refresh">刷新协作状态</button>
     </header>
     <p v-if="loading" role="status">正在读取持久协作状态…</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-else-if="!panel && !loading">当前事故暂无现场动态调查。</p>
     <template v-if="panel">
+      <div class="current-actions">
+        <h3>当前操作</h3>
+        <p v-if="loading">正在确认最新状态。</p>
+        <p v-else-if="error">状态读取失败，请刷新后再操作。</p>
+        <p v-else-if="!visibleCommands.length">
+          {{ nextRoles.length ? `当前等待${nextRoles.join("、")}操作。`
+            : panel.pending ? "调查或处置任务仍在进行，请查看当前进度。"
+              : "当前身份在本阶段没有可执行操作。" }}
+        </p>
+        <div class="collaboration-commands" aria-label="当前可用操作">
+          <button v-for="item in visibleCommands" :key="item.label" type="button"
+            :disabled="loading || sending" @click="select(item)">{{ item.label }}</button>
+        </div>
+        <details v-if="disposition && panel.approvalBasis?.length" class="approval-basis"
+          :open="activeCommand?.input === 'confirm'">
+          <summary>查看审批与派发依据</summary>
+          <section v-for="basis in panel.approvalBasis" :key="basis.title">
+            <h4>{{ basis.title }}</h4>
+            <dl>
+              <div v-for="item in basis.fields" :key="item.label">
+                <dt>{{ item.label }}</dt><dd>{{ item.value }}</dd>
+              </div>
+            </dl>
+          </section>
+        </details>
+        <form v-if="activeCommand" @submit.prevent="confirmCommand">
+          <h3>{{ activeCommand.label }}</h3>
+          <fieldset :disabled="loading || sending">
+            <label>{{ activeCommand.input === "statement" ? "人工说明" : "操作理由" }}
+              <textarea v-model="reason" required maxlength="500" />
+            </label>
+            <label v-if="activeCommand.input === 'confirm'">
+              <input v-model="confirmed" type="checkbox" required /> 已阅读当前依据，确认此操作
+            </label>
+            <div v-for="(item, index) in answers" :key="item.condition_id">
+              <label>{{ activeCommand.catalog?.[index]?.text }}
+                <select v-model="item.status">
+                  <option value="unresolved">尚未核实</option>
+                  <option value="verified">已核实</option>
+                  <option value="not_applicable">不适用</option>
+                </select>
+              </label>
+              <label>核验说明或人工观察
+                <input v-model.trim="item.explanation" required maxlength="500" />
+              </label>
+            </div>
+            <button type="submit">确认提交</button>
+          </fieldset>
+        </form>
+        <p v-if="notice" role="status">{{ notice }}</p>
+      </div>
+      <p v-if="disposition && !panel.dispositionFacts.length && !panel.execution && !panel.convergence && !loading && !error">尚无持久处置记录。</p>
       <dl>
-        <div v-for="(fact, index) in panel.facts" :key="index">
+        <div v-for="(fact, index) in (disposition ? panel.dispositionFacts : panel.facts)" :key="index">
           <dt>{{ fact.title }}</dt><dd>{{ fact.value }}</dd>
         </div>
       </dl>
-      <h3>调查轮次与任务</h3>
-      <ul>
-        <li v-for="task in panel.tasks" :key="task.id">
-          第 {{ task.round }} 轮 · {{ task.role }} · {{ task.status }} · {{ task.goal }}
-          <button type="button" @click="showEvidence(task.id)">查看证据</button>
-        </li>
-      </ul>
-      <p v-if="evidenceMessage" role="status">{{ evidenceMessage }}</p>
-      <ul v-if="evidence.length">
-        <li v-for="item in evidence" :key="item.evidence_id">
-          {{ item.summary }} · {{ item.source }} · {{ item.observed_at }} · {{ item.evidence_id }}
-        </li>
-      </ul>
-      <div class="collaboration-commands" aria-label="当前可用操作">
-        <button v-for="item in commands" :key="item.label" type="button"
-          :disabled="loading || sending" @click="select(item)">{{ item.label }}</button>
+      <DispositionReadback v-if="disposition"
+        :execution="panel.execution" :recovery="panel.recovery" :convergence="panel.convergence" />
+      <div v-show="!disposition">
+        <p v-if="evidenceReference && !reference" role="status">此引用属于其他调查，当前调查无法定位。</p>
+        <ReviewEvidenceReads v-if="panel.reviewId" :key="`${panel.runPath}/${panel.reviewId}`"
+          :run-path="panel.runPath" :review-id="panel.reviewId" @locate-evidence="locate" />
+        <CollaborationTasks :key="panel.runPath" :run-path="panel.runPath" :tasks="panel.tasks"
+          :reference="reference" @clear-reference="emit('clearEvidenceReference')" />
       </div>
-      <form v-if="active && commands.includes(active)" @submit.prevent="confirmCommand">
-        <h3>{{ active.label }}</h3>
-        <fieldset :disabled="loading || sending">
-          <label>{{ active.input === "statement" ? "人工说明" : "操作理由" }}
-            <textarea v-model="reason" required maxlength="500" />
-          </label>
-          <label v-if="active.input === 'confirm'">
-            <input v-model="confirmed" type="checkbox" required /> 已阅读当前依据，确认此操作
-          </label>
-          <div v-for="(item, index) in answers" :key="item.condition_id">
-            <label>{{ active.catalog?.[index]?.text }}
-              <select v-model="item.status">
-                <option value="unresolved">尚未核实</option>
-                <option value="verified">已核实</option>
-                <option value="not_applicable">不适用</option>
-              </select>
-            </label>
-            <label>核验说明或人工观察
-              <input v-model.trim="item.explanation" required maxlength="500" />
-            </label>
-          </div>
-          <button type="submit">确认提交</button>
-        </fieldset>
-      </form>
-      <p v-if="notice" role="status">{{ notice }}</p>
     </template>
   </section>
 </template>
 
 <style scoped>
-.trusted-collaboration { margin-block: 1rem; padding: 1rem; border: 1px solid currentColor; border-radius: .75rem; }
 header, .collaboration-commands { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
 header { justify-content: space-between; }
+.current-actions { padding: .9rem; margin-block: 1rem; background: var(--surface-raised); border: 1px solid var(--line); border-radius: 10px; }
+.current-actions h3 { margin: 0; }
 dl { display: grid; gap: .5rem; }
 dt { font-weight: 600; }
 dd { margin-inline-start: 0; overflow-wrap: anywhere; }
 label { display: block; margin-block: .5rem; }
 textarea { display: block; width: 100%; }
+.approval-basis { margin-block: .75rem; }
+.approval-basis summary { cursor: pointer; font-weight: 600; }
 </style>

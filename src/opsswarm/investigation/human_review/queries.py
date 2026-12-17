@@ -1,6 +1,5 @@
 """重评命令、准备来源与成功模型调用的历史重建。"""
 
-import json
 from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID, uuid5
@@ -135,7 +134,7 @@ async def job_source(
 
 def validate_result(source: PreparationSource, result: ReviewModelResult) -> None:
     # 来源已经按原审查调用重建，只允许原假设和原完整证据中的引用。
-    material = json.loads(next(m.content for m in source.prior_input.messages if m.role == "user"))
+    material = source.original_investigation()
     hypothesis = OpenHypothesisRecord.model_validate(material["open_hypothesis"])
     validate_review_evidence(
         result.proposal,

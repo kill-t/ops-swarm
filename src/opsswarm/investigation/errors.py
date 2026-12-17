@@ -1,5 +1,6 @@
 """调查领域错误。"""
 
+from typing import Literal
 from uuid import UUID
 
 
@@ -17,6 +18,29 @@ class UnsupportedInvestigationTarget(InvestigationError):
 
 class MissingStructuredConclusion(InvestigationError):
     """模型运行结束但没有产生约定的结构化结论。"""
+
+
+ReviewOutputErrorCode = Literal[
+    "review_output_unparseable",
+    "review_follow_up_roles_duplicated",
+    "review_follow_up_contract_invalid",
+    "review_output_invalid",
+]
+
+
+class ReviewOutputRejected(InvestigationError):
+    """仅携带独立审查回复的固定失败原因。"""
+
+    _messages: dict[ReviewOutputErrorCode, str] = {
+        "review_output_unparseable": "无法解析独立审查的结构化回复。",
+        "review_follow_up_roles_duplicated": "独立审查为同一专业重复提出补查建议。",
+        "review_follow_up_contract_invalid": "独立审查的方向、支持充分性和补查列表不符合契约。",
+        "review_output_invalid": "独立审查的结构化回复未通过提案契约。",
+    }
+
+    def __init__(self, code: ReviewOutputErrorCode) -> None:
+        self.code = code
+        super().__init__(self._messages[code])
 
 
 class UnverifiedEvidenceReference(InvestigationError):
@@ -73,9 +97,12 @@ class InvestigationDataSourceFailure(InvestigationError):
         error_code: str,
         message: str,
         http_status: int | None = None,
+        retryable: bool | None = None,
     ) -> None:
         self.error_code = error_code
         self.http_status = http_status
+        # 仅供已验证 MCP 工具错误携带准入提示，不改变证据和业务权限。
+        self.retryable = retryable
         super().__init__(message)
 
 

@@ -14,6 +14,7 @@ from opsswarm.investigation.budget.model_policy import summarize_model_usage
 from opsswarm.investigation.budget.policy import CallBudgetExceeded, remaining_time
 from opsswarm.investigation.budget.queries import read_budget_snapshot
 from opsswarm.investigation.budget.tables import CallReservationRow
+from opsswarm.investigation.budget.usage_persistence import save_reported_usage_details
 from opsswarm.investigation.human_wait.contracts import HumanWaitError
 from opsswarm.investigation.persistence.lease import normalized_now
 from opsswarm.investigation.reinvestigation_coordination.contracts import (
@@ -244,6 +245,7 @@ class ReflowLedger:
             else:
                 call.status, call.finished_at, call.error_code = status, self._now(), error_code
                 call.model_usage, call.call_result = usage_data, data
+                await save_reported_usage_details(session, call.id, usage)
             await session.flush()
             _require_lease(job, claim.lease_token, self._now())
             if status == "succeeded":

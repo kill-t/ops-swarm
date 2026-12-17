@@ -16,10 +16,12 @@ from opsswarm.investigation.budget.model_contracts import (
     ReportedModelUsage,
     TextModelMessage,
 )
+from opsswarm.investigation.budget.reported_usage import parse_reported_usage
 from opsswarm.investigation.loop.contracts import (
     AssistantMessage,
     LoopMessage,
     LoopModelResult,
+    PagedReadEvidenceArguments,
     ReadEvidenceArguments,
     ToolCall,
     ToolMessage,
@@ -27,10 +29,16 @@ from opsswarm.investigation.loop.contracts import (
 from opsswarm.investigation.runbooks.contracts import ReadRunbookArguments
 
 READ_EVIDENCE_TOOL_NAME = "read_evidence"
+READ_EVIDENCE_PAGE_TOOL_NAME = "read_evidence_page"
 READ_RUNBOOK_TOOL_NAME = "read_runbook"
 SPECIALIST_REPORT_TOOL_NAME = "SpecialistReport"
 ALLOWED_TOOL_NAMES = frozenset(
-    {READ_EVIDENCE_TOOL_NAME, READ_RUNBOOK_TOOL_NAME, SPECIALIST_REPORT_TOOL_NAME}
+    {
+        READ_EVIDENCE_TOOL_NAME,
+        READ_EVIDENCE_PAGE_TOOL_NAME,
+        READ_RUNBOOK_TOOL_NAME,
+        SPECIALIST_REPORT_TOOL_NAME,
+    }
 )
 
 
@@ -90,7 +98,11 @@ def model_result(messages: Sequence[BaseMessage]) -> LoopModelResult:
         raise ValueError("模型结果必须以唯一工具调用的 assistant 消息开始")
     call = assistant.tool_calls[0]
     if len(converted) == 1:
-        if call.name not in (READ_EVIDENCE_TOOL_NAME, READ_RUNBOOK_TOOL_NAME):
+        if call.name not in (
+            READ_EVIDENCE_TOOL_NAME,
+            READ_EVIDENCE_PAGE_TOOL_NAME,
+            READ_RUNBOOK_TOOL_NAME,
+        ):
             raise ValueError("未配对的模型结果只能请求受限读取")
         return LoopModelResult(messages=(assistant,))
     else:
@@ -104,15 +116,7 @@ def model_result(messages: Sequence[BaseMessage]) -> LoopModelResult:
 def reported_usage(raw: AIMessage) -> ReportedModelUsage | None:
     """仅接受供应商完整原始字段，避免把兼容层补零当成真实用量。"""
 
-    token_usage = raw.response_metadata.get("token_usage")
-    if isinstance(token_usage, dict):
-        return _usage_from_mapping(
-            token_usage,
-            input_key="prompt_tokens",
-            output_key="completion_tokens",
-            total_key="total_tokens",
-        )
-    return None
+    return parse_reported_usage(raw.response_metadata.get("token_usage"))
 
 
 def validate_history(messages: Sequence[LoopMessage]) -> None:
@@ -186,7 +190,9 @@ def _normalize_tool_call(call: Mapping[str, Any]) -> ToolCall:
     if not isinstance(name, str) or not isinstance(call_id, str) or not isinstance(args, dict):
         raise ValueError("工具调用缺少有效的 name、id 或 args")
     _require_allowed_tool_name(name)
-    if name == READ_EVIDENCE_TOOL_NAME:
+    if name == READ_EVIDENCE_PAGE_TOOL_NAME:
+        normalized_args = PagedReadEvidenceArguments.model_validate(args).model_dump(mode="json")
+    elif name == READ_EVIDENCE_TOOL_NAME:
         normalized_args = ReadEvidenceArguments.model_validate(args).model_dump(mode="json")
     elif name == READ_RUNBOOK_TOOL_NAME:
         normalized_args = ReadRunbookArguments.model_validate(args).model_dump(mode="json")
@@ -208,7 +214,9 @@ def _require_matching_tool_message(call: ToolCall, response: ToolMessage) -> Non
 
 def _validate_call_args(call: ToolCall) -> None:
     _require_allowed_tool_name(call.name)
-    if call.name == READ_EVIDENCE_TOOL_NAME:
+    if call.name == READ_EVIDENCE_PAGE_TOOL_NAME:
+        PagedReadEvidenceArguments.model_validate(call.args)
+    elif call.name == READ_EVIDENCE_TOOL_NAME:
         ReadEvidenceArguments.model_validate(call.args)
     elif call.name == READ_RUNBOOK_TOOL_NAME:
         ReadRunbookArguments.model_validate(call.args)
@@ -218,18 +226,3 @@ def _text_content(message: BaseMessage) -> str:
     if not isinstance(message.content, str):
         raise ValueError("工具循环只接受文本消息内容")
     return message.content
-
-
-def _usage_from_mapping(
-    usage: Mapping[str, Any], *, input_key: str, output_key: str, total_key: str
-) -> ReportedModelUsage | None:
-    values = (usage.get(input_key), usage.get(output_key), usage.get(total_key))
-    if any(value is None for value in values):
-        return None
-    return ReportedModelUsage.model_validate(
-        {
-            "input_tokens": values[0],
-            "output_tokens": values[1],
-            "total_tokens": values[2],
-        }
-    )

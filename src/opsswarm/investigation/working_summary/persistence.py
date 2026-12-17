@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from opsswarm.investigation.budget.contracts import CallReservationRecord
 from opsswarm.investigation.budget.tables import CallReservationRow
+from opsswarm.investigation.context.evidence_pages import PAGE_READ_POLICY
 from opsswarm.investigation.loop.contracts import (
     AssistantMessage,
     EvidenceToolRequest,
@@ -20,6 +21,7 @@ from opsswarm.investigation.tasks.results import TaskResultRecord
 from opsswarm.investigation.tasks.tables import AgentTaskRow
 from opsswarm.investigation.working_summary.builder import build_summary
 from opsswarm.investigation.working_summary.contracts import (
+    PAGE_SUMMARY_VERSION,
     SUMMARY_VERSION,
     TaskWorkingSummary,
     WorkingSummaryRecord,
@@ -33,6 +35,9 @@ async def expected_summary(
     task: AgentTaskRow,
     result: TaskResultRecord,
 ) -> TaskWorkingSummary:
+    run = await session.get(InvestigationRunRow, task.investigation_run_id)
+    if run is None:
+        raise TaskFactConflict("working_summary_source_invalid", "工作摘要所属运行不存在")
     evidence = await session.get(AgentTaskEvidenceRow, task.id)
     calls = list(
         await session.scalars(
@@ -51,7 +56,11 @@ async def expected_summary(
     final = max(models, key=lambda c: c.invocation_index)
     try:
         history = await saved_history(
-            session, task.investigation_run_id, result.attempt_id, final.invocation_index
+            session,
+            task.investigation_run_id,
+            result.attempt_id,
+            final.invocation_index,
+            correction_policy=run.specialist_correction_policy,
         )
         for call in calls:
             if call.task_attempt_id != result.attempt_id or call.tool_request is None:
@@ -65,19 +74,28 @@ async def expected_summary(
                 not isinstance(message, AssistantMessage)
                 or len(message.tool_calls) != 1
                 or message.tool_calls[0].id != request.tool_call_id
-                or message.tool_calls[0].name != "read_evidence"
+                or message.tool_calls[0].name
+                not in (
+                    ("read_evidence", "read_evidence_page")
+                    if run.evidence_read_policy == PAGE_READ_POLICY
+                    else ("read_evidence",)
+                )
                 or message.tool_calls[0].args != request.arguments.model_dump(mode="json")
             ):
                 raise ValueError("读取参数与持久模型请求不一致")
-        return build_summary(
+        summary = build_summary(
             result,
             TaskEvidenceRecord.model_validate(evidence, from_attributes=True),
             TaskAssignment.model_validate(task.assignment),
             tuple(CallReservationRecord.model_validate(c, from_attributes=True) for c in calls),
             CallReservationRecord.model_validate(final, from_attributes=True),
             LoopModelResult.model_validate(final.call_result),
-            history,
+            history.messages,
+            read_policy=run.evidence_read_policy,
         )
+        if summary.version != run.working_summary_policy_version:
+            raise ValueError("摘要版本与运行固定策略不一致")
+        return summary
     except ValueError as error:
         raise TaskFactConflict("working_summary_source_invalid", "工作摘要来源校验失败") from error
 
@@ -91,7 +109,7 @@ async def save_summary(
     assert run is not None
     if run.working_summary_policy_version is None:
         return
-    if run.working_summary_policy_version != SUMMARY_VERSION:
+    if run.working_summary_policy_version not in (SUMMARY_VERSION, PAGE_SUMMARY_VERSION):
         raise TaskFactConflict("working_summary_policy_invalid", "不支持的工作摘要策略")
     summary = await expected_summary(session, task, result)
     session.add(
@@ -99,7 +117,7 @@ async def save_summary(
             task_id=task.id,
             investigation_run_id=task.investigation_run_id,
             attempt_id=result.attempt_id,
-            version=SUMMARY_VERSION,
+            version=run.working_summary_policy_version,
             summary=summary.model_dump(mode="json"),
             content_sha256=material_hash(summary),
             created_at=result.created_at,

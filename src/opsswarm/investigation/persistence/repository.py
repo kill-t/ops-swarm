@@ -1,15 +1,15 @@
-"""调查运行、Evidence Board 与 PostgreSQL 租约任务仓储。"""
+"""调查创建、完成与 PostgreSQL 租约事务，保留原查询入口。"""
 
 import hashlib
 import json
-from collections import defaultdict
 from datetime import UTC, datetime, timedelta
-from typing import Literal, cast
+from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
 from sqlalchemy import and_, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from opsswarm.agents.memory.evidence_duplicates import DEDUP_POLICY as EVIDENCE_HISTORY_POLICY
 from opsswarm.experience.context_policy import CoordinationExperiencePolicy
 from opsswarm.incidents import IncidentAction, IncidentActor
 from opsswarm.incidents.persistence.repository import transition_incident_in_session
@@ -23,55 +23,77 @@ from opsswarm.investigation.budget.contracts import CallBudgetPolicy
 from opsswarm.investigation.budget.model_contracts import ModelBudgetPolicy
 from opsswarm.investigation.budget.settlement import close_open_reservations
 from opsswarm.investigation.challenge import validate_hypothesis_challenge
+from opsswarm.investigation.context.alert_title import project_alert_title, request_for_model
 from opsswarm.investigation.context.contracts import (
     ContextPolicyVersion,
+)
+from opsswarm.investigation.context.evidence_pages import PAGE_READ_POLICY
+from opsswarm.investigation.context.review_policy import (
+    REVIEW_EVIDENCE_POLICIES,
+    ReviewEvidencePolicy,
 )
 from opsswarm.investigation.context.selection import (
     resolve_context_policy,
     select_context_prompt,
 )
-from opsswarm.investigation.coordination.contracts import CoordinationPolicy
+from opsswarm.investigation.context.summary_policy import SUMMARY_INPUT_POLICY, SummaryInputPolicy
+from opsswarm.investigation.coordination.contracts import (
+    COORDINATION_ROLE_KEYS,
+    CoordinationInputPolicy,
+    CoordinationPolicy,
+)
 from opsswarm.investigation.coordination.hashing import coordination_hash
-from opsswarm.investigation.coordination.persistence import validated_policy
 from opsswarm.investigation.coordination.tables import InvestigationCoordinationPolicyRow
 from opsswarm.investigation.errors import (
     GraphThreadIdMismatch,
     InvestigationRunNotFound,
+    UnsupportedInvestigationTarget,
     WorkItemLeaseLost,
     WorkItemNotFound,
 )
 from opsswarm.investigation.graph_thread import build_graph_thread_id
 from opsswarm.investigation.handoff.contracts import TerminalHandoffRecord
+from opsswarm.investigation.loop.correction import (
+    CORRECTION_POLICIES,
+    REPORT_TOOL_CORRECTION,
+    CorrectionPolicy,
+)
+from opsswarm.investigation.loop.repetition import (
+    EVIDENCE_REPEAT_POLICY,
+    PAGE_REPEAT_POLICY,
+    REPEAT_READ_HINT,
+    RepeatReadHintPolicy,
+)
 from opsswarm.investigation.models import (
-    EvidenceKind,
     EvidenceObservation,
-    EvidenceRelation,
     HypothesisChallenge,
-    HypothesisStatus,
     InvestigationArtifacts,
     InvestigationDataSourceMode,
     InvestigationMetrics,
     InvestigationMode,
-    InvestigationRequest,
     InvestigationRunResult,
     InvestigationRunStatus,
-    RootCause,
     SpecialistReport,
     WorkItemError,
     WorkItemKind,
     WorkItemStatus,
 )
 from opsswarm.investigation.persistence.attempt_settlement import finalize_attempt
+from opsswarm.investigation.persistence.queries import (
+    InvestigationQueries,
+    load_start_coordination_policy,
+)
+from opsswarm.investigation.persistence.record_mapping import (
+    stored_attempt,
+    stored_run,
+    stored_work_item,
+)
 from opsswarm.investigation.persistence.records import (
     ClaimedInvestigation,
     StartedInvestigation,
     StoredEvidenceBoard,
-    StoredEvidenceItem,
-    StoredHypothesis,
-    StoredHypothesisEvidence,
     StoredInvestigationAttempt,
     StoredInvestigationRun,
-    StoredSpecialistReport,
     StoredWorkItem,
 )
 from opsswarm.investigation.persistence.tables import (
@@ -90,15 +112,24 @@ from opsswarm.investigation.prompt_versions import (
 from opsswarm.investigation.prompt_versions import (
     SINGLE_AGENT_PROMPT_VERSION as CURRENT_SINGLE_AGENT_PROMPT_VERSION,
 )
-from opsswarm.investigation.tasks.evidence import EvidencePolicyVersion
-from opsswarm.investigation.tasks.settlement import interrupt_tasks, require_complete_results
+from opsswarm.investigation.reinvestigation_coordination.projection import (
+    COMPACT_PROJECTION_POLICY as REFLOW_INPUT_POLICY,
+)
+from opsswarm.investigation.review.contracts import FOLLOW_UP_SCOPE_POLICY
+from opsswarm.investigation.synthesis.abstention import SYNTHESIS_OUTCOME_POLICY
+from opsswarm.investigation.tasks.settlement import (
+    has_terminal_task_failure,
+    interrupt_tasks,
+    require_complete_results,
+)
 from opsswarm.investigation.workflow_versions import (
-    DYNAMIC_INVESTIGATION_GRAPH_VERSION,
+    FROZEN_DYNAMIC_INVESTIGATION_GRAPH_VERSION,
     LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION,
     InvestigationGraphVersion,
     WorkflowVersion,
     validate_workflow_route,
 )
+from opsswarm.investigation.working_summary.contracts import PAGE_SUMMARY_VERSION
 from opsswarm.observability import TraceContextCarrier
 
 DEFAULT_PROMPT_VERSION = CURRENT_SINGLE_AGENT_PROMPT_VERSION
@@ -117,15 +148,34 @@ _WORK_KIND_BY_MODE = {
 class InvestigationStore:
     """原子创建调查任务，并提供带租约令牌的 Worker 状态迁移。"""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        summary_input_policy: SummaryInputPolicy | None = SUMMARY_INPUT_POLICY,
+        coordination_input_policy: CoordinationInputPolicy | None = COORDINATION_ROLE_KEYS,
+        specialist_correction_policy: CorrectionPolicy | None = REPORT_TOOL_CORRECTION,
+        synthesis_outcome: bool = True,
+        follow_up_scope: bool = True,
+    ) -> None:
+        if summary_input_policy not in (None, SUMMARY_INPUT_POLICY):
+            raise ValueError("根摘要投影策略不受支持")
+        self._summary_input_policy = summary_input_policy
+        if coordination_input_policy not in (None, COORDINATION_ROLE_KEYS):
+            raise ValueError("协调输入策略不受支持")
+        self._coordination_input_policy = coordination_input_policy
+        if specialist_correction_policy not in (None, *CORRECTION_POLICIES):
+            raise ValueError("专业纠正策略不受支持")
+        self._specialist_correction_policy = specialist_correction_policy
+        self._synthesis_outcome = synthesis_outcome
+        self._follow_up_scope = follow_up_scope
         self._session_factory = session_factory
+        self._queries = InvestigationQueries(session_factory)
 
     async def get_terminal_handoff(self, run_id: UUID) -> TerminalHandoffRecord | None:
         """交接查询独立重建来源，不读取工作流 checkpoint。"""
 
-        from opsswarm.investigation.handoff.persistence import TerminalHandoffStore
-
-        return await TerminalHandoffStore(self._session_factory).get(run_id)
+        return await self._queries.get_terminal_handoff(run_id)
 
     async def start_investigation(
         self,
@@ -141,6 +191,9 @@ class InvestigationStore:
         call_budget: CallBudgetPolicy | None = None,
         model_budget: ModelBudgetPolicy | None = None,
         context_policy_version: ContextPolicyVersion | None = None,
+        evidence_read_policy: Literal["evidence-page-v1"] | None = None,
+        review_evidence_policy: ReviewEvidencePolicy | None = None,
+        repeat_read_hint_policy: RepeatReadHintPolicy | None = None,
         coordination_policy: CoordinationPolicy | None = None,
         coordination_experience_policy_version: CoordinationExperiencePolicy | None = None,
         data_source_mode: InvestigationDataSourceMode = InvestigationDataSourceMode.FROZEN,
@@ -150,6 +203,13 @@ class InvestigationStore:
 
         occurred_at = _normalize_time(occurred_at, field_name="occurred_at")
         validate_workflow_route(workflow_version, mode, data_source_mode)
+        if evidence_read_policy is not None and (
+            evidence_read_policy != PAGE_READ_POLICY
+            or workflow_version is not WorkflowVersion.V3
+            or data_source_mode is not InvestigationDataSourceMode.LIVE
+            or EVIDENCE_HISTORY_POLICY != "evidence-history-dedup-v2"
+        ):
+            raise ValueError("分页只支持当前现场 v3 的固定历史策略")
         if (call_budget is not None or model_budget is not None) and workflow_version not in (
             WorkflowVersion.V2,
             WorkflowVersion.V3,
@@ -162,6 +222,23 @@ class InvestigationStore:
             model_budget,
             context_policy_version,
         )
+        if repeat_read_hint_policy is not None and (
+            repeat_read_hint_policy != REPEAT_READ_HINT
+            or workflow_version is not WorkflowVersion.V3
+            or data_source_mode is not InvestigationDataSourceMode.LIVE
+            or context_policy_version != "summary-context-v1"
+            or EVIDENCE_HISTORY_POLICY != "evidence-history-dedup-v2"
+            or (evidence_read_policy is None and EVIDENCE_REPEAT_POLICY != "evidence-repeat-v1")
+        ):
+            raise ValueError("重复读取提醒只支持已固定重复准入的现场 v3")
+        if review_evidence_policy is not None and (
+            review_evidence_policy not in REVIEW_EVIDENCE_POLICIES
+            or workflow_version is not WorkflowVersion.V3
+            or data_source_mode is not InvestigationDataSourceMode.LIVE
+            or context_policy_version != "summary-context-v1"
+            or self._summary_input_policy != SUMMARY_INPUT_POLICY
+        ):
+            raise ValueError("可选审查证据策略只支持当前现场 v3 的根摘要")
         if coordination_experience_policy_version is not None:
             if coordination_experience_policy_version != "coordination-experience-v1":
                 raise ValueError("不支持的协调经验上下文策略")
@@ -170,7 +247,6 @@ class InvestigationStore:
                 or context_policy_version != "summary-context-v1"
                 or model_budget is None
                 or model_budget.profile.structured_output_method != "function_calling"
-                or DYNAMIC_INVESTIGATION_GRAPH_VERSION != "dynamic-investigation-graph-v15"
             ):
                 raise ValueError("协调经验上下文只支持当前 v3 调查")
         if workflow_version in (WorkflowVersion.V2, WorkflowVersion.V3):
@@ -200,6 +276,8 @@ class InvestigationStore:
                 and data_source_mode is InvestigationDataSourceMode.LIVE
             )
             if live_v3:
+                if incident.incident.service_name != "order-service":
+                    raise UnsupportedInvestigationTarget(incident.incident.service_name)
                 resolved_evidence_policy = "task-evidence-live-dynamic-mcp-v1"
             elif live_v2:
                 resolved_evidence_policy = "task-evidence-live-mcp-v1"
@@ -207,6 +285,8 @@ class InvestigationStore:
                 resolved_evidence_policy = "task-evidence-v1"
             else:
                 resolved_evidence_policy = None
+            read_policy = evidence_read_policy
+            title_view = project_alert_title(incident.incident.title) if live_v3 else None
             run_row = InvestigationRunRow(
                 id=run_id,
                 incident_id=incident_id,
@@ -221,7 +301,7 @@ class InvestigationStore:
                 graph_version=(
                     LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION
                     if live_v3
-                    else DYNAMIC_INVESTIGATION_GRAPH_VERSION
+                    else FROZEN_DYNAMIC_INVESTIGATION_GRAPH_VERSION
                     if workflow_version is WorkflowVersion.V3
                     else None
                 ),
@@ -231,9 +311,32 @@ class InvestigationStore:
                 coordination_experience_policy_version=(coordination_experience_policy_version),
                 call_budget=call_budget.model_dump(mode="json") if call_budget else None,
                 model_budget=model_budget.model_dump(mode="json") if model_budget else None,
-                reflow_input_policy="reflow-projection-v1" if live_v3 else None,
+                alert_title_view=title_view.model_dump(mode="json") if title_view else None,
+                reflow_input_policy=REFLOW_INPUT_POLICY if live_v3 else None,
+                evidence_history_policy=EVIDENCE_HISTORY_POLICY if live_v3 else None,
+                evidence_read_policy=read_policy,
+                follow_up_scope_policy=FOLLOW_UP_SCOPE_POLICY
+                if live_v3 and self._follow_up_scope
+                else None,
+                synthesis_outcome_policy=SYNTHESIS_OUTCOME_POLICY
+                if live_v3 and self._synthesis_outcome
+                else None,
+                summary_input_policy=self._summary_input_policy if live_v3 else None,
+                coordination_input_policy=self._coordination_input_policy if live_v3 else None,
+                specialist_correction_policy=self._specialist_correction_policy
+                if live_v3
+                else None,
+                review_evidence_policy=review_evidence_policy,
+                repeat_read_hint_policy=repeat_read_hint_policy,
+                evidence_repeat_policy=PAGE_REPEAT_POLICY
+                if read_policy
+                else EVIDENCE_REPEAT_POLICY
+                if live_v3
+                else None,
                 context_policy_version=context_policy_version,
-                working_summary_policy_version="task-working-summary-v1"
+                working_summary_policy_version=PAGE_SUMMARY_VERSION
+                if read_policy
+                else "task-working-summary-v1"
                 if context_policy_version in ("evidence-read-v1", "summary-context-v1")
                 else None,
                 observation_cutoff_at=occurred_at.replace(microsecond=0)
@@ -289,133 +392,29 @@ class InvestigationStore:
                 await session.flush()
             return StartedInvestigation(
                 incident=incident,
-                run=_stored_run(run_row, coordination_policy=coordination_policy),
-                work_item=_stored_work_item(work_row),
+                run=stored_run(run_row, coordination_policy=coordination_policy),
+                work_item=stored_work_item(work_row),
             )
 
     async def get_run(self, run_id: UUID) -> StoredInvestigationRun:
         """读取一个调查运行。"""
 
-        async with self._session_factory() as session:
-            row = await session.get(InvestigationRunRow, run_id)
-            if row is None:
-                raise InvestigationRunNotFound(run_id)
-            return _stored_run(
-                row,
-                coordination_policy=await _load_start_coordination_policy(session, row),
-            )
+        return await self._queries.get_run(run_id)
 
     async def get_evidence_board(self, run_id: UUID) -> StoredEvidenceBoard:
         """读取按稳定顺序组装的证据、专业报告及其引用。"""
 
-        async with self._session_factory() as session:
-            run_row = await session.get(InvestigationRunRow, run_id)
-            if run_row is None:
-                raise InvestigationRunNotFound(run_id)
-
-            evidence_rows = list(
-                await session.scalars(
-                    select(EvidenceItemRow)
-                    .where(EvidenceItemRow.investigation_run_id == run_id)
-                    .order_by(EvidenceItemRow.evidence_key)
-                )
-            )
-            report_rows = list(
-                await session.scalars(
-                    select(SpecialistReportRow)
-                    .where(SpecialistReportRow.investigation_run_id == run_id)
-                    .order_by(SpecialistReportRow.specialist)
-                )
-            )
-            link_rows = list(
-                await session.scalars(
-                    select(SpecialistReportEvidenceRow).where(
-                        SpecialistReportEvidenceRow.investigation_run_id == run_id
-                    )
-                )
-            )
-            hypothesis_rows = list(
-                await session.scalars(
-                    select(HypothesisRow)
-                    .where(HypothesisRow.investigation_run_id == run_id)
-                    .order_by(HypothesisRow.created_at, HypothesisRow.id)
-                )
-            )
-            hypothesis_evidence_rows = list(
-                await session.scalars(
-                    select(HypothesisEvidenceRow).where(
-                        HypothesisEvidenceRow.investigation_run_id == run_id
-                    )
-                )
-            )
-            evidence_key_by_id = {row.id: row.evidence_key for row in evidence_rows}
-            evidence_ids_by_report: defaultdict[UUID, list[str]] = defaultdict(list)
-            for link in link_rows:
-                evidence_ids_by_report[link.specialist_report_id].append(
-                    evidence_key_by_id[link.evidence_item_id]
-                )
-            assessments_by_hypothesis: defaultdict[UUID, list[StoredHypothesisEvidence]] = (
-                defaultdict(list)
-            )
-            for relation in hypothesis_evidence_rows:
-                assessments_by_hypothesis[relation.hypothesis_id].append(
-                    _stored_hypothesis_evidence(
-                        relation,
-                        evidence_id=evidence_key_by_id[relation.evidence_item_id],
-                    )
-                )
-
-            return StoredEvidenceBoard(
-                investigation_run_id=run_id,
-                status=InvestigationRunStatus(run_row.status),
-                conclusion=(
-                    InvestigationRunResult.model_validate(run_row.result).conclusion
-                    if run_row.result is not None
-                    else None
-                ),
-                evidence_items=tuple(_stored_evidence_item(row) for row in evidence_rows),
-                specialist_reports=tuple(
-                    _stored_specialist_report(
-                        row,
-                        evidence_ids=tuple(sorted(evidence_ids_by_report[row.id])),
-                    )
-                    for row in report_rows
-                ),
-                hypotheses=tuple(
-                    _stored_hypothesis(
-                        row,
-                        evidence_assessments=tuple(
-                            sorted(
-                                assessments_by_hypothesis[row.id],
-                                key=lambda item: item.evidence_id,
-                            )
-                        ),
-                    )
-                    for row in hypothesis_rows
-                ),
-            )
+        return await self._queries.get_evidence_board(run_id)
 
     async def get_work_item(self, work_item_id: UUID) -> StoredWorkItem:
         """读取一个持久任务。"""
 
-        async with self._session_factory() as session:
-            row = await session.get(WorkItemRow, work_item_id)
-            if row is None:
-                raise WorkItemNotFound(work_item_id)
-            return _stored_work_item(row)
+        return await self._queries.get_work_item(work_item_id)
 
     async def list_attempts(self, run_id: UUID) -> tuple[StoredInvestigationAttempt, ...]:
         """按尝试序号读取一次调查的完整 Worker 历史。"""
 
-        async with self._session_factory() as session:
-            if await session.get(InvestigationRunRow, run_id) is None:
-                raise InvestigationRunNotFound(run_id)
-            rows = await session.scalars(
-                select(InvestigationAttemptRow)
-                .where(InvestigationAttemptRow.investigation_run_id == run_id)
-                .order_by(InvestigationAttemptRow.attempt_number)
-            )
-            return tuple(_stored_attempt(row) for row in rows)
+        return await self._queries.list_attempts(run_id)
 
     async def ensure_graph_thread_id(
         self,
@@ -443,9 +442,9 @@ class InvestigationStore:
                 await session.flush()
             elif row.graph_thread_id != expected_thread_id:
                 raise GraphThreadIdMismatch(f"调查运行 {run_id} 已关联到不匹配的 graph_thread_id")
-            return _stored_run(
+            return stored_run(
                 row,
-                coordination_policy=await _load_start_coordination_policy(session, row),
+                coordination_policy=await load_start_coordination_policy(session, row),
             )
 
     async def claim_next(
@@ -585,18 +584,13 @@ class InvestigationStore:
                 session.add(attempt_row)
                 await session.flush()
                 return ClaimedInvestigation(
-                    run=_stored_run(
+                    run=stored_run(
                         run_row,
-                        coordination_policy=await _load_start_coordination_policy(session, run_row),
+                        coordination_policy=await load_start_coordination_policy(session, run_row),
                     ),
-                    work_item=_stored_work_item(row),
-                    attempt=_stored_attempt(attempt_row),
-                    request=InvestigationRequest(
-                        incident_id=incident_row.id,
-                        service_name=incident_row.service_name,
-                        title=incident_row.title,
-                        started_at=incident_row.started_at,
-                    ),
+                    work_item=stored_work_item(row),
+                    attempt=stored_attempt(attempt_row),
+                    request=request_for_model(incident_row, run_row.alert_title_view),
                 )
 
         raise RuntimeError("单次领取清理了过多耗尽任务，请再次轮询")
@@ -677,9 +671,9 @@ class InvestigationStore:
                 created_at=occurred_at,
             )
             await session.flush()
-            return _stored_run(
+            return stored_run(
                 run_row,
-                coordination_policy=await _load_start_coordination_policy(session, run_row),
+                coordination_policy=await load_start_coordination_policy(session, run_row),
             )
 
     async def fail(
@@ -689,14 +683,14 @@ class InvestigationStore:
         lease_token: UUID,
         occurred_at: datetime,
         error: WorkItemError,
-        retry_delay: timedelta,
+        retry_delay: timedelta | None,
         retryable: bool = True,
         usage: ModelUsageTelemetry | None = None,
     ) -> StoredWorkItem:
         """记录失败；允许重试且有剩余次数时延迟，否则进入终态。"""
 
         occurred_at = _normalize_time(occurred_at, field_name="occurred_at")
-        if not timedelta(0) <= retry_delay <= timedelta(hours=1):
+        if retry_delay is not None and not timedelta(0) <= retry_delay <= timedelta(hours=1):
             raise ValueError("retry_delay 必须在 0 到 1 小时之间")
         usage = usage or ModelUsageTelemetry()
 
@@ -704,7 +698,36 @@ class InvestigationStore:
             work_row = await _locked_work_item(session, work_item_id)
             _require_valid_lease(work_row, lease_token=lease_token, occurred_at=occurred_at)
             run_row = await _require_run(session, work_row.investigation_run_id)
-            will_retry = retryable and work_row.attempt_count < work_row.max_attempts
+            terminal_task = await has_terminal_task_failure(session, run_row.id)
+            if retryable and terminal_task:
+                error = WorkItemError(
+                    error_code="specialist_task_terminal_failure",
+                    message="专业任务已不可重试或尝试耗尽，停止父任务自动重试",
+                )
+            can_retry = (
+                retryable and not terminal_task and work_row.attempt_count < work_row.max_attempts
+            )
+            retry_at = None
+            if can_retry:
+                if retry_delay is None:
+                    error = WorkItemError(
+                        error_code=error.error_code,
+                        message="供应商要求的等待超过本地退避上限，停止父任务自动重试",
+                    )
+                else:
+                    retry_at = occurred_at + retry_delay
+                    if run_row.started_at is not None and run_row.call_budget is not None:
+                        policy = CallBudgetPolicy.model_validate(run_row.call_budget)
+                        deadline = run_row.started_at + timedelta(
+                            seconds=policy.max_duration_seconds
+                        )
+                        if retry_at >= deadline:
+                            retry_at = None
+                            error = WorkItemError(
+                                error_code=error.error_code,
+                                message="下一可领取时间达到原调查截止，停止父任务自动重试",
+                            )
+            will_retry = retry_at is not None
             await close_open_reservations(session, run_row.id, occurred_at)
             await interrupt_tasks(
                 session, run_row.id, now=occurred_at, will_retry=will_retry, expired=False
@@ -723,7 +746,7 @@ class InvestigationStore:
                 error=error,
                 model_name=None,
             )
-            if not will_retry:
+            if retry_at is None:
                 _mark_terminal_failure(
                     work_row,
                     run_row,
@@ -733,7 +756,7 @@ class InvestigationStore:
             else:
                 error_payload = error.model_dump(mode="json")
                 work_row.status = WorkItemStatus.PENDING.value
-                work_row.available_at = occurred_at + retry_delay
+                work_row.available_at = retry_at
                 work_row.locked_by = None
                 work_row.locked_until = None
                 work_row.lease_token = None
@@ -743,7 +766,7 @@ class InvestigationStore:
                 run_row.last_error = error_payload
                 run_row.updated_at = occurred_at
             await session.flush()
-            return _stored_work_item(work_row)
+            return stored_work_item(work_row)
 
 
 async def _persist_evidence_board(
@@ -968,202 +991,3 @@ def _mark_terminal_failure(
     run_row.last_error = error_payload
     run_row.completed_at = occurred_at
     run_row.updated_at = occurred_at
-
-
-def _stored_run(
-    row: InvestigationRunRow,
-    *,
-    coordination_policy: CoordinationPolicy | None = None,
-) -> StoredInvestigationRun:
-    return StoredInvestigationRun(
-        id=row.id,
-        incident_id=row.incident_id,
-        mode=InvestigationMode(row.mode),
-        data_source_mode=InvestigationDataSourceMode(row.data_source_mode),
-        status=InvestigationRunStatus(row.status),
-        prompt_version=row.prompt_version,
-        workflow_version=WorkflowVersion(row.workflow_version),
-        graph_version=cast(InvestigationGraphVersion | None, row.graph_version),
-        coordination_policy_version=cast(
-            Literal["dynamic-coordination-v1"] | None,
-            row.coordination_policy_version,
-        ),
-        coordination_experience_policy_version=cast(
-            CoordinationExperiencePolicy | None,
-            row.coordination_experience_policy_version,
-        ),
-        coordination_policy=coordination_policy,
-        call_budget=CallBudgetPolicy.model_validate(row.call_budget) if row.call_budget else None,
-        context_policy_version=cast(ContextPolicyVersion | None, row.context_policy_version),
-        working_summary_policy_version=cast(
-            Literal["task-working-summary-v1"] | None, row.working_summary_policy_version
-        ),
-        evidence_policy_version=cast(EvidencePolicyVersion | None, row.evidence_policy_version),
-        observation_cutoff_at=row.observation_cutoff_at,
-        model_budget=ModelBudgetPolicy.model_validate(row.model_budget)
-        if row.model_budget
-        else None,
-        graph_thread_id=row.graph_thread_id,
-        model_name=row.model_name,
-        result=(
-            InvestigationRunResult.model_validate(row.result) if row.result is not None else None
-        ),
-        metrics=(
-            InvestigationMetrics.model_validate(row.metrics) if row.metrics is not None else None
-        ),
-        last_error=WorkItemError.model_validate(row.last_error)
-        if row.last_error is not None
-        else None,
-        created_at=row.created_at,
-        started_at=row.started_at,
-        completed_at=row.completed_at,
-        updated_at=row.updated_at,
-    )
-
-
-async def _load_start_coordination_policy(
-    session: AsyncSession,
-    row: InvestigationRunRow,
-) -> CoordinationPolicy | None:
-    if row.coordination_policy_version is None:
-        return None
-    policy_row = await session.get(InvestigationCoordinationPolicyRow, row.id)
-    if policy_row is None:
-        raise ValueError("v3 调查缺少启动时固定的协调策略")
-    record = validated_policy(policy_row)
-    if record.version != row.coordination_policy_version:
-        raise ValueError("v3 调查的协调策略版本与运行快照不一致")
-    return record.policy
-
-
-def _stored_work_item(row: WorkItemRow) -> StoredWorkItem:
-    return StoredWorkItem(
-        id=row.id,
-        investigation_run_id=row.investigation_run_id,
-        kind=WorkItemKind(row.kind),
-        status=WorkItemStatus(row.status),
-        idempotency_key=row.idempotency_key,
-        available_at=row.available_at,
-        locked_by=row.locked_by,
-        locked_until=row.locked_until,
-        lease_token=row.lease_token,
-        attempt_count=row.attempt_count,
-        max_attempts=row.max_attempts,
-        last_error=WorkItemError.model_validate(row.last_error)
-        if row.last_error is not None
-        else None,
-        trace_context=(
-            TraceContextCarrier.model_validate(row.trace_context)
-            if row.trace_context is not None
-            else None
-        ),
-        created_at=row.created_at,
-        updated_at=row.updated_at,
-        completed_at=row.completed_at,
-    )
-
-
-def _stored_attempt(row: InvestigationAttemptRow) -> StoredInvestigationAttempt:
-    pricing = (
-        ModelPricing(
-            input_cost_per_million_usd=row.input_cost_per_million_usd,
-            output_cost_per_million_usd=row.output_cost_per_million_usd,
-        )
-        if row.input_cost_per_million_usd is not None
-        and row.output_cost_per_million_usd is not None
-        else None
-    )
-    return StoredInvestigationAttempt(
-        id=row.id,
-        investigation_run_id=row.investigation_run_id,
-        work_item_id=row.work_item_id,
-        attempt_number=row.attempt_number,
-        status=InvestigationAttemptStatus(row.status),
-        worker_id=row.worker_id,
-        model_name=row.model_name,
-        pricing=pricing,
-        usage=ModelUsageTelemetry(
-            model_request_count=row.model_request_count,
-            usage_complete=row.usage_complete,
-            input_tokens=row.input_tokens,
-            output_tokens=row.output_tokens,
-            total_tokens=row.total_tokens,
-            estimated_cost_usd=row.estimated_cost_usd,
-        ),
-        started_at=row.started_at,
-        lease_expires_at=row.lease_expires_at,
-        finished_at=row.finished_at,
-        duration_ms=row.duration_ms,
-        will_retry=row.will_retry,
-        error=(
-            WorkItemError(error_code=row.error_code, message=row.error_message)
-            if row.error_code is not None and row.error_message is not None
-            else None
-        ),
-    )
-
-
-def _stored_evidence_item(row: EvidenceItemRow) -> StoredEvidenceItem:
-    return StoredEvidenceItem(
-        id=row.id,
-        investigation_run_id=row.investigation_run_id,
-        evidence_id=row.evidence_key,
-        kind=EvidenceKind(row.kind),
-        source=row.source,
-        summary=row.summary,
-        observed_at=row.observed_at,
-        attributes=row.attributes,
-        content_hash=row.content_hash,
-        created_at=row.created_at,
-    )
-
-
-def _stored_specialist_report(
-    row: SpecialistReportRow,
-    *,
-    evidence_ids: tuple[str, ...],
-) -> StoredSpecialistReport:
-    return StoredSpecialistReport(
-        id=row.id,
-        investigation_run_id=row.investigation_run_id,
-        specialist=EvidenceKind(row.specialist),
-        summary=row.summary,
-        findings=tuple(row.findings),
-        evidence_ids=evidence_ids,
-        confidence=row.confidence,
-        created_at=row.created_at,
-    )
-
-
-def _stored_hypothesis_evidence(
-    row: HypothesisEvidenceRow,
-    *,
-    evidence_id: str,
-) -> StoredHypothesisEvidence:
-    return StoredHypothesisEvidence(
-        evidence_item_id=row.evidence_item_id,
-        evidence_id=evidence_id,
-        relation=EvidenceRelation(row.relation),
-        rule_code=row.rule_code,
-        rationale=row.rationale,
-        created_at=row.created_at,
-    )
-
-
-def _stored_hypothesis(
-    row: HypothesisRow,
-    *,
-    evidence_assessments: tuple[StoredHypothesisEvidence, ...],
-) -> StoredHypothesis:
-    return StoredHypothesis(
-        id=row.id,
-        investigation_run_id=row.investigation_run_id,
-        root_cause=RootCause(row.root_cause),
-        statement=row.statement,
-        confidence=row.confidence,
-        status=HypothesisStatus(row.status),
-        challenge_summary=row.challenge_summary,
-        rule_version=row.rule_version,
-        evidence_assessments=evidence_assessments,
-        created_at=row.created_at,
-    )

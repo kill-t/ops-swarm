@@ -8,14 +8,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from opsswarm.execution.release.observer import utc_now
-from opsswarm.execution.release_jobs.store import lock_parent
 from opsswarm.incidents.convergence.contracts import ConvergenceError, ConvergenceView
 from opsswarm.incidents.convergence.policy import compile_convergence
-from opsswarm.incidents.convergence.queries import read_convergence
+from opsswarm.incidents.convergence.queries import read_convergence, validate_convergence_projection
 from opsswarm.incidents.convergence.tables import CandidateIncidentConvergenceRow
 from opsswarm.incidents.models import ActorType, IncidentActor, IncidentStatus
 from opsswarm.incidents.persistence.repository import transition_incident_in_session
 from opsswarm.incidents.persistence.tables import AlertRow, IncidentRow
+from opsswarm.investigation.candidate.locking import lock_candidate_parent
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.human_wait.state import lock_wait_run
 from opsswarm.investigation.persistence.lease import normalized_now
@@ -43,9 +43,7 @@ class CandidateIncidentConvergenceStore:
                         "candidate_convergence_integrity_violation", "槽位释放缺少收敛事实"
                     )
                 return ConvergenceView(record=None)
-            return ConvergenceView(
-                record=await read_convergence(session, run, row, clock=self._clock)
-            )
+            return ConvergenceView(record=await read_convergence(session, run, row))
 
     async def converge_next(self) -> bool:
         skipped: list[UUID] = []
@@ -78,14 +76,12 @@ class CandidateIncidentConvergenceStore:
                 )
                 if work is None:
                     continue
-                run = await lock_parent(session, run_id, candidate.candidate_job_id)
+                run = await lock_candidate_parent(session, run_id, candidate.candidate_job_id)
                 prior = await session.get(CandidateIncidentConvergenceRow, run_id)
                 if prior is not None:
-                    await read_convergence(session, run, prior, clock=self._clock)
+                    await read_convergence(session, run, prior)
                     continue
-                settlement, recovery = await read_settlement_sources(
-                    session, run, clock=self._clock
-                )
+                settlement, recovery, _ = await read_settlement_sources(session, run)
                 incident = await session.get(IncidentRow, run.incident_id)
                 assert incident is not None
                 alert = await session.scalar(
@@ -129,6 +125,7 @@ class CandidateIncidentConvergenceStore:
                 if content.slot_released:
                     run.candidate_slot_released_at = now
                     await session.flush()
-                await read_convergence(session, run, row, clock=self._clock)
+                # 来源已在同一父锁事务下校验，写后只需核对本次新投影。
+                await validate_convergence_projection(session, run, row, content)
                 return True
         return False

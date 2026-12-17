@@ -81,12 +81,12 @@ class ComposeControl:
 
         return collect(self)
 
-    def require_frozen_worker(self) -> None:
+    def require_live_worker(self) -> None:
         running = self._run("ps", "--status", "running", "--services").split()
-        require("investigation-worker-frozen" in running, "preflight", "frozen_worker_not_running")
+        require("investigation-worker-live" in running, "preflight", "live_worker_not_running")
 
     def restart_handoff_services(self) -> None:
-        self._run("restart", "--no-deps", "-t", "15", "control-api", "investigation-worker-frozen")
+        self._run("restart", "--no-deps", "-t", "15", "control-api", "investigation-worker-live")
 
     def clock(self) -> dict:
         running = set(self._run("ps", "--status", "running", "--services").split())

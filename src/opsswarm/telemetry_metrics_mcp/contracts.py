@@ -83,7 +83,7 @@ class QueryServiceMetricsRequest(_StrictContract):
 class QueryServiceMetricsError(_StrictContract):
     code: Literal["invalid_window", "telemetry_source_unavailable", "internal_error"]
     message: str = Field(min_length=1, max_length=200)
-    retryable: bool
+    retryable: bool = Field(strict=True)
 
 
 def _bounded_ratio(attributes: Mapping[str, object], name: str) -> float:

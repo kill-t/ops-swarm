@@ -7,7 +7,7 @@ from fastapi import APIRouter, Request, Response
 from opsswarm.execution.release_jobs.api import VersionPath
 from opsswarm.execution.release_jobs.contracts import ROUTE
 from opsswarm.verification.candidate.contracts import RecoveryError, RecoveryView
-from opsswarm.verification.candidate.store import CandidateRecoveryStore
+from opsswarm.verification.candidate.queries import CandidateRecoveryQueries
 
 
 def create_candidate_recovery_router() -> APIRouter:
@@ -21,10 +21,10 @@ def create_candidate_recovery_router() -> APIRouter:
         request: Request,
         response: Response,
     ) -> RecoveryView:
-        store = getattr(request.app.state, "candidate_recovery_store", None)
-        if not isinstance(store, CandidateRecoveryStore):
+        queries = getattr(request.app.state, "candidate_recovery_queries", None)
+        if not isinstance(queries, CandidateRecoveryQueries):
             raise RecoveryError("recovery_unavailable", "恢复验证存储未初始化", 503)
         response.headers["Cache-Control"] = "no-store"
-        return await store.get(run_id, job_id, int(version))
+        return await queries.get(run_id, job_id, int(version))
 
     return router

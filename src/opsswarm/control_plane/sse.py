@@ -10,8 +10,8 @@ from uuid import UUID
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from opsswarm.control_plane.incident_schemas import IncidentEventResponse
 from opsswarm.control_plane.replay_stream import replay_events
-from opsswarm.control_plane.schemas import IncidentEventResponse
 from opsswarm.incidents.persistence import StoredIncidentEvent
 
 Sleep = Callable[[float], Awaitable[None]]

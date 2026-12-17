@@ -38,7 +38,7 @@ watch(
   { immediate: true },
 );
 
-onUnmounted(() => store.clearSelection());
+onUnmounted(() => store.clear());
 </script>
 
 <template>

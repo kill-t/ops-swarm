@@ -14,11 +14,13 @@ from opsswarm.investigation.budget.model_contracts import (
     ModelBudgetUsage,
     ReportedModelUsage,
 )
+from opsswarm.investigation.errors import ReviewOutputErrorCode
 from opsswarm.investigation.tasks.contracts import TaskModel
 
 CallErrorCode = Literal[
     "operation_failed",
     "operation_cancelled",
+    "model_response_disconnected",
     "run_deadline_exceeded",
     "telemetry_mcp_invalid_request",
     "telemetry_mcp_timeout",
@@ -26,6 +28,12 @@ CallErrorCode = Literal[
     "telemetry_mcp_protocol_error",
     "telemetry_mcp_invalid_result",
     "telemetry_mcp_tool_error",
+    "parallel_evidence_reads",
+    "malformed_specialist_report",
+    "hypothesis_review_support_mismatch",
+    "hypothesis_review_evidence_mismatch",
+    "open_hypothesis_evidence_mismatch",
+    ReviewOutputErrorCode,
 ]
 
 

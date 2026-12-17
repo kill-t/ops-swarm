@@ -5,6 +5,7 @@ import json
 from datetime import datetime
 from uuid import UUID, uuid4
 
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -17,6 +18,9 @@ from opsswarm.incidents import (
     IncidentVersionConflict,
 )
 from opsswarm.incidents.persistence.tables import IncidentEventRow, IncidentRow
+from opsswarm.investigation.persistence.tables import InvestigationRunRow
+from opsswarm.investigation.workflow_versions import LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION
+from opsswarm.reports.candidate_history import load_candidate_disposition
 from opsswarm.reports.errors import (
     IncidentReportIntegrityViolation,
     IncidentReportNotFound,
@@ -24,17 +28,19 @@ from opsswarm.reports.errors import (
     IncidentReportTooLarge,
 )
 from opsswarm.reports.models import (
-    REPORT_SCHEMA_VERSION,
     IncidentReportContent,
     IncidentReportCreation,
     IncidentReportIncident,
     IncidentReportTimelineEntry,
+    LiveIncidentReportContent,
+    ReportContent,
     StoredIncidentReport,
 )
 from opsswarm.reports.persistence.tables import IncidentReportRow
 from opsswarm.workroom.repository import load_workroom_snapshot_in_session
 
 MAX_REPORT_TIMELINE_EVENTS = 500
+_REPORT_CONTENT = TypeAdapter[ReportContent](ReportContent)
 
 
 class IncidentReportStore:
@@ -95,7 +101,7 @@ class IncidentReportStore:
                     maximum=MAX_REPORT_TIMELINE_EVENTS,
                 )
 
-            content = IncidentReportContent(
+            content: ReportContent = IncidentReportContent(
                 generated_at=occurred_at,
                 generated_by_id=generated_by_id,
                 incident=IncidentReportIncident(
@@ -118,12 +124,27 @@ class IncidentReportStore:
                 workroom=workroom,
                 timeline=tuple(_timeline_entry(row) for row in event_rows),
             )
+            if workroom.investigation is not None:
+                run = await session.get(InvestigationRunRow, workroom.investigation.id)
+                if (
+                    run is not None
+                    and run.graph_version == LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION
+                ):
+                    disposition = await load_candidate_disposition(session, run, content.incident)
+                    content = LiveIncidentReportContent(
+                        generated_at=content.generated_at,
+                        generated_by_id=content.generated_by_id,
+                        incident=content.incident,
+                        workroom=content.workroom,
+                        timeline=content.timeline,
+                        candidate_disposition=disposition,
+                    )
             content_json = content.model_dump(mode="json")
             row = IncidentReportRow(
                 id=uuid4(),
                 incident_id=incident.id,
                 incident_version=incident.version,
-                schema_version=REPORT_SCHEMA_VERSION,
+                schema_version=content.schema_version,
                 content_hash=_content_hash(content),
                 content=content_json,
                 created_at=occurred_at,
@@ -171,7 +192,7 @@ async def load_incident_report_in_session(
     return _stored_report(row)
 
 
-def _content_hash(content: IncidentReportContent) -> str:
+def _content_hash(content: ReportContent) -> str:
     canonical_json = json.dumps(
         content.model_dump(mode="json"),
         ensure_ascii=False,
@@ -182,14 +203,17 @@ def _content_hash(content: IncidentReportContent) -> str:
 
 
 def _stored_report(row: IncidentReportRow) -> StoredIncidentReport:
-    content = IncidentReportContent.model_validate(row.content)
-    if row.schema_version != REPORT_SCHEMA_VERSION or _content_hash(content) != row.content_hash:
+    try:
+        content = _REPORT_CONTENT.validate_python(row.content)
+    except ValidationError as error:
+        raise IncidentReportIntegrityViolation(row.id) from error
+    if row.schema_version != content.schema_version or _content_hash(content) != row.content_hash:
         raise IncidentReportIntegrityViolation(row.id)
     return StoredIncidentReport(
         id=row.id,
         incident_id=row.incident_id,
         incident_version=row.incident_version,
-        schema_version=REPORT_SCHEMA_VERSION,
+        schema_version=content.schema_version,
         content_hash=row.content_hash,
         content=content,
         created_at=row.created_at,

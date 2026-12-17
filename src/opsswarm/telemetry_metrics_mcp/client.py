@@ -11,11 +11,15 @@ import anyio
 import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
+from mcp.types import REQUEST_TIMEOUT
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from opsswarm.investigation.errors import InvestigationDataSourceFailure
+from opsswarm.investigation.mcp_http_client import open_mcp_http_client
 from opsswarm.investigation.models import EvidenceObservation
+from opsswarm.investigation.retry_policy import transient_mcp_tool_failure
 from opsswarm.observation_window import ObservationWindow
 from opsswarm.telemetry_metrics_mcp.contracts import (
     QUERY_SERVICE_METRICS_RESPONSE_ADAPTER,
@@ -111,12 +115,10 @@ class TelemetryMcpMetricDataSource:
             ) from error
 
         try:
-            timeout = httpx2.Timeout(self._settings.request_timeout_seconds)
             async with (
-                httpx2.AsyncClient(
-                    timeout=timeout,
+                open_mcp_http_client(
+                    timeout_seconds=self._settings.request_timeout_seconds,
                     transport=self._transport,
-                    trust_env=False,
                 ) as http_client,
                 streamable_http_client(
                     self._settings.endpoint_url,
@@ -207,6 +209,15 @@ class TelemetryMcpMetricDataSource:
                 message="Telemetry Metrics MCP 返回结构无效",
             ) from error
 
+        if (
+            response.service_name != request.service_name
+            or response.window_start != request.window_start
+            or response.window_end != request.window_end
+        ):
+            raise InvestigationDataSourceFailure(
+                error_code="telemetry_mcp_invalid_result",
+                message="Telemetry Metrics MCP 返回范围与请求不匹配",
+            )
         is_error = getattr(result, "is_error", None)
         if isinstance(response, QueryServiceMetricsFailure):
             if is_error is not True:
@@ -217,20 +228,12 @@ class TelemetryMcpMetricDataSource:
             raise InvestigationDataSourceFailure(
                 error_code="telemetry_mcp_tool_error",
                 message="Telemetry Metrics MCP 工具执行失败",
+                retryable=transient_mcp_tool_failure(response.error.code, response.error.retryable),
             )
         if is_error is not False or not isinstance(response, QueryServiceMetricsSuccess):
             raise InvestigationDataSourceFailure(
                 error_code="telemetry_mcp_invalid_result",
                 message="Telemetry Metrics MCP 成功标记不一致",
-            )
-        if (
-            response.service_name != request.service_name
-            or response.window_start != request.window_start
-            or response.window_end != request.window_end
-        ):
-            raise InvestigationDataSourceFailure(
-                error_code="telemetry_mcp_invalid_result",
-                message="Telemetry Metrics MCP 返回范围与请求不匹配",
             )
         return response.evidence
 
@@ -251,6 +254,8 @@ def _contract_schema(value: object) -> object:
 
 def _contains_timeout(error: BaseException) -> bool:
     if isinstance(error, (TimeoutError, httpx2.TimeoutException)):
+        return True
+    if isinstance(error, MCPError) and error.code == REQUEST_TIMEOUT:
         return True
     if isinstance(error, BaseExceptionGroup):
         return any(_contains_timeout(item) for item in error.exceptions)

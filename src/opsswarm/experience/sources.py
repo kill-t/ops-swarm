@@ -8,7 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from opsswarm.approval.persistence.tables import ApprovalRequestRow
 from opsswarm.execution.persistence.repository import stored_operation_execution_from_row
 from opsswarm.execution.persistence.tables import OperationExecutionRow
-from opsswarm.experience.contracts import ExperienceError, ExperienceSource, SourceEvidence
+from opsswarm.experience.contracts import (
+    ExperienceError,
+    ExperienceSource,
+    ExperienceSourceValue,
+    LiveExperienceSource,
+    SourceEvidence,
+)
 from opsswarm.incidents import IncidentStatus
 from opsswarm.incidents.persistence.tables import IncidentRow
 from opsswarm.investigation.models import (
@@ -33,7 +39,13 @@ from opsswarm.investigation.persistence.tables import (
 from opsswarm.planning import VerificationOperator, VerificationRule
 from opsswarm.planning.persistence.repository import load_action_plan_in_session
 from opsswarm.planning.persistence.tables import ActionPlanRow
-from opsswarm.reports.errors import IncidentReportIntegrityViolation, IncidentReportNotFound
+from opsswarm.reports.candidate_history import load_candidate_disposition
+from opsswarm.reports.errors import (
+    IncidentReportIntegrityViolation,
+    IncidentReportNotFound,
+    IncidentReportSourceInvalid,
+)
+from opsswarm.reports.models import LiveIncidentReportContent
 from opsswarm.reports.persistence.repository import load_incident_report_in_session
 from opsswarm.verification.models import (
     VerificationFailure,
@@ -48,7 +60,7 @@ from opsswarm.verification.persistence.tables import VerificationRunRow, Verific
 from opsswarm.workroom.models import WorkroomInvestigationSummary
 
 
-async def load_source(session: AsyncSession, report_id: UUID) -> ExperienceSource:
+async def load_source(session: AsyncSession, report_id: UUID) -> ExperienceSourceValue:
     """在任务创建事务中加载来源，任何缺失、漂移或越界均失败关闭。"""
     try:
         return await _load_source(session, report_id)
@@ -56,7 +68,13 @@ async def load_source(session: AsyncSession, report_id: UUID) -> ExperienceSourc
         raise
     except IncidentReportNotFound:
         raise ExperienceError("experience_report_not_found", "复盘报告不存在", 404) from None
-    except (IncidentReportIntegrityViolation, ValueError, KeyError, RuntimeError):
+    except (
+        IncidentReportIntegrityViolation,
+        IncidentReportSourceInvalid,
+        ValueError,
+        KeyError,
+        RuntimeError,
+    ):
         raise ExperienceError("source_conflict", "经验来源完整性或关联校验失败") from None
 
 
@@ -65,7 +83,7 @@ def _require(value: object) -> None:
         raise ExperienceError("source_not_ready", "复盘尚无完整的调查与恢复验证来源")
 
 
-async def _load_source(session: AsyncSession, report_id: UUID) -> ExperienceSource:
+async def _load_source(session: AsyncSession, report_id: UUID) -> ExperienceSourceValue:
     report = await load_incident_report_in_session(session, report_id)
     incident = await session.get(IncidentRow, report.incident_id)
     _require(incident)
@@ -78,6 +96,20 @@ async def _load_source(session: AsyncSession, report_id: UUID) -> ExperienceSour
     ):
         raise ExperienceError("source_conflict", "复盘与事故最终状态不一致")
     room = report.content.workroom
+    if isinstance(report.content, LiveIncidentReportContent):
+        stored = report.content.candidate_disposition
+        live_run = await session.get(InvestigationRunRow, stored.convergence.investigation_run_id)
+        if live_run is None or stored != await load_candidate_disposition(
+            session, live_run, report.content.incident
+        ):
+            raise ExperienceError("source_conflict", "现场复盘与原候选处置事实不一致")
+        return LiveExperienceSource(
+            report_id=report.id,
+            report_content_hash=report.content_hash,
+            incident_id=report.incident_id,
+            service_name=report.content.incident.service_name,
+            report=report,
+        )
     for stage in (
         room.investigation,
         room.evidence_board,

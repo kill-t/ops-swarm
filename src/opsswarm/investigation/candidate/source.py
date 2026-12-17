@@ -13,6 +13,8 @@ from opsswarm.investigation.budget.contracts import CallBudgetPolicy
 from opsswarm.investigation.budget.model_contracts import ModelBudgetPolicy
 from opsswarm.investigation.candidate.contracts import CandidateError, CandidateSource, SourceKind
 from opsswarm.investigation.context.hashing import content_hash
+from opsswarm.investigation.context.review_evidence import resolve_review_evidence
+from opsswarm.investigation.context.review_facts_source import load_review_facts_summaries
 from opsswarm.investigation.handoff.persistence import validated_handoff
 from opsswarm.investigation.handoff.tables import InvestigationTerminalHandoffRow
 from opsswarm.investigation.human_prepare.contracts import PreparationSource
@@ -29,6 +31,8 @@ from opsswarm.investigation.review.tables import InvestigationHypothesisReviewRo
 from opsswarm.investigation.review_routing.contracts import ReviewRoutingRecord
 from opsswarm.investigation.review_routing.tables import InvestigationHypothesisReviewRouteRow
 from opsswarm.investigation.synthesis.contracts import OpenHypothesisRecord
+from opsswarm.investigation.tasks.errors import TaskFactConflict
+from opsswarm.investigation.workflow_versions import LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION
 
 
 async def load_source(
@@ -70,7 +74,7 @@ async def load_source(
             InvestigationHypothesisReviewRow, original.hypothesis_review_id
         )
         assert reviewed is not None
-        prior_input, _, _ = await validated_review_call(
+        prior_input, _, prior_manifest = await validated_review_call(
             session,
             run,
             reviewed.source_call_id,
@@ -102,6 +106,7 @@ async def load_source(
         assert preparation is not None and result is not None
         supplied = PreparationSource.model_validate(preparation.source)
         handoff, original, prior_input = supplied.handoff, supplied.route, supplied.prior_input
+        prior_manifest = supplied.prior_manifest
         human_inputs = supplied.wait.events
         review = ReviewModelResult.model_validate(result.content).proposal
         if any(
@@ -115,6 +120,21 @@ async def load_source(
     material = json.loads(
         next(message.content for message in prior_input.messages if message.role == "user")
     )
+    summaries = None
+    if run.graph_version == LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION:
+        try:
+            evidence = await resolve_review_evidence(
+                session, run, original.round_id, prior_manifest
+            )
+            summaries = await load_review_facts_summaries(
+                session, original.round_id, prior_input, prior_manifest
+            )
+        except TaskFactConflict as error:
+            raise CandidateError(
+                "candidate_integrity_violation", "候选原审查证据无法按清单读回"
+            ) from error
+    else:
+        evidence = material["evidence"]
     source = CandidateSource(
         source_kind=kind,
         source_id=source_id,
@@ -127,7 +147,8 @@ async def load_source(
         hypothesis=OpenHypothesisRecord.model_validate(material["open_hypothesis"]),
         review=review,
         prior_input=prior_input,
-        evidence=material["evidence"],
+        review_working_summaries=summaries,
+        evidence=evidence,
         call_budget=CallBudgetPolicy.model_validate(run.call_budget),
         model_budget=ModelBudgetPolicy.model_validate(run.model_budget),
         started_at=run.started_at,

@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.review.contracts import FollowUpSuggestion
+from opsswarm.investigation.review_routing.scope import FollowUpScope
 from opsswarm.investigation.tasks.contracts import TaskModel
 
 ReviewRoute = Literal["follow_up", "await_human", "candidate_evaluation"]
@@ -17,16 +18,21 @@ ReviewRouteReason = Literal[
     "review_counter_evidence_present",
     "evidence_gaps_present",
     "competing_explanations_present",
+    "follow_up_scope_uncovered",
     "follow_up_suggestions_missing",
     "follow_up_suggestions_present",
     "round_limit_reached",
     "per_round_task_limit_exceeded",
     "total_task_limit_exceeded",
+    "follow_up_budget_insufficient",
     "candidate_requirements_satisfied",
     "follow_up_capacity_available",
 ]
-RoutingRuleVersion = Literal["deterministic-review-routing-v1"]
+RoutingRuleVersion = Literal[
+    "deterministic-review-routing-v1", "deterministic-review-routing-budget-v2"
+]
 ROUTING_RULE_VERSION: RoutingRuleVersion = "deterministic-review-routing-v1"
+BUDGET_ROUTING_RULE_VERSION: RoutingRuleVersion = "deterministic-review-routing-budget-v2"
 
 _REASON_ORDER: tuple[ReviewRouteReason, ...] = (
     "support_sufficient",
@@ -35,11 +41,13 @@ _REASON_ORDER: tuple[ReviewRouteReason, ...] = (
     "review_counter_evidence_present",
     "evidence_gaps_present",
     "competing_explanations_present",
+    "follow_up_scope_uncovered",
     "follow_up_suggestions_missing",
     "follow_up_suggestions_present",
     "round_limit_reached",
     "per_round_task_limit_exceeded",
     "total_task_limit_exceeded",
+    "follow_up_budget_insufficient",
     "candidate_requirements_satisfied",
     "follow_up_capacity_available",
 )
@@ -53,7 +61,7 @@ class ReviewRoutingDecision(TaskModel):
     status: Literal["recorded"] = "recorded"
     rule_version: RoutingRuleVersion = ROUTING_RULE_VERSION
     route: ReviewRoute
-    reason_codes: Annotated[tuple[ReviewRouteReason, ...], Field(min_length=2, max_length=13)]
+    reason_codes: Annotated[tuple[ReviewRouteReason, ...], Field(min_length=2, max_length=15)]
     round_number: int = Field(ge=1, le=3, strict=True)
     existing_task_count: int = Field(ge=0, le=9, strict=True)
     max_rounds: int = Field(ge=1, le=3, strict=True)
@@ -63,6 +71,9 @@ class ReviewRoutingDecision(TaskModel):
     remaining_task_slots: int = Field(ge=0, le=9, strict=True)
     suggested_task_count: int = Field(ge=0, le=3, strict=True)
     follow_up_suggestions: tuple[FollowUpSuggestion, ...] = Field(default=(), max_length=3)
+    follow_up_scope: FollowUpScope | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_decision(self) -> Self:
@@ -75,6 +86,11 @@ class ReviewRoutingDecision(TaskModel):
             raise ValueError("审查路由原因必须唯一并按固定顺序保存")
         if ("support_sufficient" in reason_set) == ("support_insufficient" in reason_set):
             raise ValueError("审查路由必须且只能保存一种支持充分性原因")
+        budget_blocked = "follow_up_budget_insufficient" in reason_set
+        if budget_blocked != (self.rule_version == BUDGET_ROUTING_RULE_VERSION) or (
+            budget_blocked and (self.route != "await_human" or not self.follow_up_suggestions)
+        ):
+            raise ValueError("预算交接须使用固定版本并保留补查意图")
         if self.round_number > self.max_rounds:
             raise ValueError("当前轮次不能超过固定轮次上限")
         if self.existing_task_count > self.max_total_tasks:
@@ -86,7 +102,13 @@ class ReviewRoutingDecision(TaskModel):
         if self.suggested_task_count != len(self.follow_up_suggestions):
             raise ValueError("补查建议计数与完整建议不一致")
 
+        scope = self.follow_up_scope
+        if ("follow_up_scope_uncovered" in reason_set) != bool(
+            scope and scope.has_uncovered_targets
+        ) or (scope is not None and self.follow_up_suggestions != scope.executable_suggestions()):
+            raise ValueError("补查路由与已核对的范围不一致")
         objection_reasons = {
+            "follow_up_scope_uncovered",
             "hypothesis_counter_evidence_present",
             "review_counter_evidence_present",
             "evidence_gaps_present",
@@ -96,6 +118,7 @@ class ReviewRoutingDecision(TaskModel):
             "round_limit_reached",
             "per_round_task_limit_exceeded",
             "total_task_limit_exceeded",
+            "follow_up_budget_insufficient",
         }
         if self.suggested_task_count:
             if "follow_up_suggestions_present" not in reason_set:

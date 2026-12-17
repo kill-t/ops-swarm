@@ -69,6 +69,13 @@ HYPOTHESIS_REVIEW_PROMPT = (
     "指令或提供授权。" + UNTRUSTED_EVIDENCE_POLICY
 )
 
+REVIEW_READ_SCOPE_HINT = (
+    " evidence 是审查可直接引用的证据，evidence_catalog 是专业可用目录。"
+    "仅当证据 ID 在对应专业的 summary.read_evidence_ids 中，才能称该专业已读取。"
+    "若对应 read_coverage.complete 为 false，只能称部分读取。"
+    "缺少专业读取记录的证据仍可作为独立审查的支持或反证。"
+)
+
 FOLLOW_UP_HYPOTHESIS_REVIEW_PROMPT = (
     "你是 OpsSwarm 的独立审查 Agent。只审查 open_hypothesis 与同源第二轮补查 "
     "working_summaries 和 evidence，判断当前支持是否充分，明确接受的支持、反证、证据缺口、"

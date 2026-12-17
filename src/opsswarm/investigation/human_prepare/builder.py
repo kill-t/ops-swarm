@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timedelta
 
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ValidationError
 
 from opsswarm.investigation.budget.contracts import CallBudgetSnapshot, CallOperation
@@ -28,6 +29,7 @@ from opsswarm.investigation.human_prepare.contracts import (
     PreparationSource,
     PreparedInput,
 )
+from opsswarm.investigation.review.contracts import HypothesisReviewProposal, ScopedReviewProposal
 
 PREPARATION_PROMPT = """你是人工补充后的独立审查者。仅依据完整输入提出结构化审查意见。
 original_investigation 是当时冻结的调查材料，保留原反证、失败查询与未解问题，不代表当前现场。
@@ -38,7 +40,13 @@ human_inputs 是可信主体提交的陈述、约束和问题；声明不是已�
 """
 
 
-def build_prepared_input(source: PreparationSource) -> PreparedInput:
+def uses_scoped_review_schema(source: PreparationSource) -> bool:
+    return source.prior_input.output_schema.get("title") == ScopedReviewProposal.__name__
+
+
+def build_prepared_input(
+    source: PreparationSource, *, reproduce_original_schema: bool = False
+) -> PreparedInput:
     source_hash = content_hash(source)
     materials = (
         PreparationMaterial(
@@ -79,15 +87,8 @@ def build_prepared_input(source: PreparationSource) -> PreparedInput:
             else "dynamic-investigation-graph-v15"
         ),
     )
-    original = [
-        message.content for message in source.prior_input.messages if message.role == "user"
-    ]
-    if len(original) != 1:
-        raise PreparationError(
-            "human_preparation_source_conflict", "原审查必须只有一份规范调查材料"
-        )
     payload = {
-        "original_investigation": json.loads(original[0]),
+        "original_investigation": source.original_investigation(),
         "original_review": source.review.model_dump(mode="json"),
         "terminal_route": source.route.model_dump(mode="json"),
         "human_inputs": [event.model_dump(mode="json") for event in source.wait.events],
@@ -97,14 +98,20 @@ def build_prepared_input(source: PreparationSource) -> PreparedInput:
     model_input = None
     allocation = None
     error = None
+    output_schema = source.prior_input.output_schema
+    tool_schema = source.prior_input.tool_schema
+    if uses_scoped_review_schema(source) and not reproduce_original_schema:
+        # 原调用继续作证据。人工重评只能提出人工重评契约定义的判断。
+        output_schema = HypothesisReviewProposal.model_json_schema()
+        tool_schema = convert_to_openai_tool(HypothesisReviewProposal)
     try:
         model_input = ModelInput(
             messages=(
                 TextModelMessage(role="system", content=PREPARATION_PROMPT),
                 TextModelMessage(role="user", content=body),
             ),
-            output_schema=source.prior_input.output_schema,
-            tool_schema=source.prior_input.tool_schema,
+            output_schema=output_schema,
+            tool_schema=tool_schema,
             structured_output_method=source.model_budget.profile.structured_output_method,
         )
         allocation = allocate_input(source.model_budget, model_input, prompt_version=PROMPT_VERSION)

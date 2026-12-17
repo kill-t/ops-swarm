@@ -13,15 +13,15 @@ from opsswarm.execution.release_jobs.contracts import (
     ExecutionJobView,
     ExecutionSubmission,
 )
-from opsswarm.execution.release_jobs.store import ReleaseExecutionStore
+from opsswarm.execution.release_jobs.operator_store import ReleaseExecutionOperatorStore
 from opsswarm.identity.models import OperatorPrincipal
 
 VersionPath = Annotated[str, Path(pattern=r"^[1-8]$")]
 
 
-def get_store(request: Request) -> ReleaseExecutionStore:
+def get_store(request: Request) -> ReleaseExecutionOperatorStore:
     store = getattr(request.app.state, "release_execution_store", None)
-    if not isinstance(store, ReleaseExecutionStore):
+    if not isinstance(store, ReleaseExecutionOperatorStore):
         raise ExecutionJobError("release_execution_unavailable", "执行任务存储未初始化", 503)
     return store
 

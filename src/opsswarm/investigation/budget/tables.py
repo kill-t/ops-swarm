@@ -7,10 +7,13 @@ from uuid import UUID
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
+    ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
@@ -22,6 +25,23 @@ from opsswarm.database.base import Base
 class CallReservationRow(Base):
     __tablename__ = "investigation_call_reservations"
     __table_args__ = (
+        Index(
+            "uq_call_reservations_specialist_correction_per_task",
+            "task_id",
+            unique=True,
+            postgresql_where=text(
+                "error_code IN ('parallel_evidence_reads', 'malformed_specialist_report')"
+            ),
+        ),
+        CheckConstraint(
+            "error_code IS NULL OR "
+            "error_code NOT IN ('parallel_evidence_reads', 'malformed_specialist_report') OR "
+            "(status = 'failed' AND kind = 'model' AND "
+            "operation IN ('analyze_log', 'analyze_metric', 'analyze_change') AND "
+            "task_id IS NOT NULL AND task_attempt_id IS NOT NULL AND "
+            "model_input IS NOT NULL AND call_result IS NULL AND tool_request IS NULL)",
+            name="ck_call_reservations_specialist_correction",
+        ),
         CheckConstraint(
             "(operation='evaluate_reinvestigation_candidate')=(reflow_candidate_attempt_id "
             "IS NOT NULL)",
@@ -145,9 +165,10 @@ class CallReservationRow(Base):
             "_input ->> 'version', '') IN ('coordination-model-input-v1','coordination-expe"
             "rience-input-v1') AND COALESCE(call_result ->> 'version', '') = 'coordination-"
             "model-result-v1') OR (operation = 'synthesize' AND NOT (model_input ? 'version"
-            "') AND COALESCE(call_result ->> 'version', '') = 'open-hypothesis-synthesis-re"
-            "sult-v1') OR (operation IN ('review', 'human_review') AND NOT (model_input ? '"
-            "version') AND COALESCE(call_result ->> 'version', '') = 'hypothesis-review-res"
+            "') AND COALESCE(call_result ->> 'version', '') IN "
+            "('open-hypothesis-synthesis-result-v1', 'synthesis-abstention-result-v1')) OR "
+            "(operation IN ('review', 'human_review') AND NOT (model_input ? 'version')"
+            " AND COALESCE(call_result ->> 'version', '') = 'hypothesis-review-res"
             "ult-v1') OR (operation = 'evaluate_candidate' AND NOT (model_input ? 'version'"
             ") AND COALESCE(call_result ->> 'version', '') = 'candidate-model-result-v1') O"
             "R (operation='coordinate_reinvestigation' AND NOT (model_input ? 'version') AN"
@@ -163,7 +184,9 @@ class CallReservationRow(Base):
             "'review', 'human_review', 'evaluate_candidate', 'coordinate_reinvestigation', "
             "'analyze_reinvestigation', 'synthesize_reinvestigation', 'review_reinvestigati"
             "on', 'evaluate_reinvestigation_candidate') AND COALESCE(model_input ->> 'versi"
-            "on', '') IN ('evidence-loop-input-v1','runbook-loop-input-v1')))) OR (kind = '"
+            "on', '') IN ('evidence-loop-input-v1','runbook-loop-input-v1',"
+            "'evidence-history-input-v1','evidence-history-input-v2',"
+            "'evidence-page-input-v1')))) OR (kind = '"
             "tool' AND tool_request IS NOT NULL))))",
             name="ck_call_reservations_loop_payload",
         ),
@@ -198,6 +221,13 @@ class CallReservationRow(Base):
             "AND jsonb_typeof(context_manifest) = 'object' AND "
             "octet_length(context_manifest::text) <= 32768)",
             name="ck_call_reservations_context_manifest",
+        ),
+        CheckConstraint(
+            "model_assembly IS NULL OR (kind = 'model' AND model_input IS NOT NULL AND "
+            "jsonb_typeof(model_assembly) = 'object' AND "
+            "octet_length(model_assembly::text) <= 4096 "
+            "AND (model_assembly ->> 'version') IS NOT DISTINCT FROM 'model-assembly-v1')",
+            name="ck_call_reservations_model_assembly",
         ),
         UniqueConstraint(
             "id",
@@ -304,7 +334,35 @@ class CallReservationRow(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     context_manifest: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     model_input: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    model_assembly: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     model_allocation: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     model_usage: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     tool_request: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     call_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class ReportedUsageDetailsRow(Base):
+    """独立保存单笔调用的供应商细分，预算原值仍留在调用账本。"""
+
+    __tablename__ = "investigation_reported_usage_details"
+    __table_args__ = (
+        CheckConstraint(
+            "num_nonnulls(cache_read_input_tokens, cache_miss_input_tokens, "
+            "cache_write_input_tokens, reasoning_output_tokens) >= 1 AND "
+            "(cache_read_input_tokens BETWEEN 0 AND 1000000000) IS NOT FALSE AND "
+            "(cache_miss_input_tokens BETWEEN 0 AND 1000000000) IS NOT FALSE AND "
+            "(cache_write_input_tokens BETWEEN 0 AND 1000000000) IS NOT FALSE AND "
+            "(reasoning_output_tokens BETWEEN 0 AND 1000000000) IS NOT FALSE",
+            name="ck_reported_usage_details_counts",
+        ),
+    )
+
+    call_id: Mapped[UUID] = mapped_column(
+        PostgreSQLUUID(as_uuid=True),
+        ForeignKey("investigation_call_reservations.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    cache_read_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_miss_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    cache_write_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    reasoning_output_tokens: Mapped[int | None] = mapped_column(Integer)

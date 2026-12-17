@@ -45,7 +45,7 @@ export interface IncidentPage {
 }
 
 export interface CloseIncidentAuditInput {
-  actor_id: string;
+  actor_id?: string;
   reason: string;
 }
 

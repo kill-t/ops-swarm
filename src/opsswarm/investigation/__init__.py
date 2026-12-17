@@ -4,7 +4,6 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from opsswarm.investigation.agent import SingleAgentInvestigator
     from opsswarm.investigation.challenge import challenge_investigation
     from opsswarm.investigation.changes import (
         ChangeApiOnlyInvestigationDataSource,
@@ -52,7 +51,6 @@ if TYPE_CHECKING:
         WorkItemKind,
         WorkItemStatus,
     )
-    from opsswarm.investigation.parallel_graph import LangGraphParallelInvestigator
     from opsswarm.investigation.prometheus import (
         PrometheusInvestigationSettings,
         PrometheusOnlyInvestigationDataSource,
@@ -79,7 +77,6 @@ __all__ = [
     "InvestigationRequest",
     "InvestigationRunStatus",
     "InvestigationRunResult",
-    "LangGraphParallelInvestigator",
     "LiveChangeProvider",
     "LiveInvestigationDataSource",
     "LiveInvestigationSettings",
@@ -90,7 +87,6 @@ __all__ = [
     "PrometheusOnlyInvestigationDataSource",
     "Recommendation",
     "RootCause",
-    "SingleAgentInvestigator",
     "SpecialistReport",
     "WorkItemKind",
     "WorkItemStatus",
@@ -102,7 +98,6 @@ __all__ = [
 
 # 读取数据契约无需加载模型运行器或演练 HTTP 应用；保留既有包级导出。
 _EXPORT_MODULES = {
-    "SingleAgentInvestigator": "opsswarm.investigation.agent",
     "challenge_investigation": "opsswarm.investigation.challenge",
     "ChangeApiOnlyInvestigationDataSource": "opsswarm.investigation.changes",
     "ChangeInvestigationSettings": "opsswarm.investigation.changes",
@@ -138,7 +133,6 @@ _EXPORT_MODULES = {
     "SpecialistReport": "opsswarm.investigation.models",
     "WorkItemKind": "opsswarm.investigation.models",
     "WorkItemStatus": "opsswarm.investigation.models",
-    "LangGraphParallelInvestigator": "opsswarm.investigation.parallel_graph",
     "PrometheusInvestigationSettings": "opsswarm.investigation.prometheus",
     "PrometheusOnlyInvestigationDataSource": "opsswarm.investigation.prometheus",
 }

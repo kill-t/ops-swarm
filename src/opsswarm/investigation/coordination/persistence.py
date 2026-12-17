@@ -38,9 +38,9 @@ from opsswarm.investigation.tasks.identity import round_content_hash, round_spec
 from opsswarm.investigation.tasks.store import create_round_in_transaction
 from opsswarm.investigation.tasks.tables import AgentTaskRow, InvestigationRoundRow
 from opsswarm.investigation.workflow_versions import (
-    DYNAMIC_FOLLOW_UP_GRAPH_VERSIONS,
-    DYNAMIC_THIRD_ROUND_PLANNING_GRAPH_VERSIONS,
+    DynamicStage,
     is_supported_dynamic_source,
+    supports_stage,
 )
 
 
@@ -50,9 +50,9 @@ def utc_now() -> datetime:
 
 def _supports_follow_up_plan_source(graph_version: str | None, source_round: int) -> bool:
     if source_round == 1:
-        return graph_version in DYNAMIC_FOLLOW_UP_GRAPH_VERSIONS
+        return supports_stage(graph_version, DynamicStage.FOLLOW_UP_PLANNING)
     if source_round == 2:
-        return graph_version in DYNAMIC_THIRD_ROUND_PLANNING_GRAPH_VERSIONS
+        return supports_stage(graph_version, DynamicStage.THIRD_ROUND_PLANNING)
     return False
 
 
@@ -181,7 +181,7 @@ async def validated_plan(
         if record.source_review_route_id is not None:
             await _validate_follow_up_plan_source(session, run, record, cutoff, snapshot_id)
         elif (
-            run.graph_version in DYNAMIC_FOLLOW_UP_GRAPH_VERSIONS
+            supports_stage(run.graph_version, DynamicStage.FOLLOW_UP_PLANNING)
             and record.plan.assignment.round_number > 1
         ):
             raise ValueError("补查图的后续轮次缺少审查路由来源")
@@ -470,7 +470,10 @@ class CoordinationPlanStore:
         async with active_investigation_transaction(
             self._session_factory, run_id, lease_token, self._clock
         ) as (session, parent, incident, run, now):
-            if run.graph_version in DYNAMIC_FOLLOW_UP_GRAPH_VERSIONS and proposal.round_number > 1:
+            if (
+                supports_stage(run.graph_version, DynamicStage.FOLLOW_UP_PLANNING)
+                and proposal.round_number > 1
+            ):
                 raise TaskFactConflict(
                     "follow_up_plan_source_required",
                     "补查图的后续轮次必须由审查路由专用入口创建",

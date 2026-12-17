@@ -139,6 +139,10 @@ function retryLabel(attempt: InvestigationAttempt): string | null {
           <code>{{ attempt.error.error_code }}</code>
           <span>{{ attempt.error.message }}</span>
         </p>
+        <details>
+          <summary>查看本次尝试数据</summary>
+          <pre>{{ JSON.stringify(attempt, null, 2) }}</pre>
+        </details>
         <footer v-if="retryLabel(attempt)" class="attempt-retry">
           {{ retryLabel(attempt) }}
         </footer>

@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 
-from opsswarm.experience.contracts import ExperienceDraft, ExperienceError, ExperienceSource
+from opsswarm.experience.contracts import ExperienceDraft, ExperienceError, ExperienceSourceValue
 from opsswarm.experience.projection import project_source
 from opsswarm.experience.store import ExperienceStore
 
@@ -15,7 +15,7 @@ class ExperienceWorker:
         store: ExperienceStore,
         *,
         worker_id: str,
-        projector: Callable[[ExperienceSource], ExperienceDraft] = project_source,
+        projector: Callable[[ExperienceSourceValue], ExperienceDraft] = project_source,
     ) -> None:
         self._store = store
         self._worker_id = worker_id

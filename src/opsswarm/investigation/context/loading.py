@@ -9,13 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from opsswarm.incidents.persistence.tables import IncidentRow
 from opsswarm.investigation.budget.contracts import CallOperation
 from opsswarm.investigation.budget.policy import operation_role
+from opsswarm.investigation.context.alert_title import request_for_model
 from opsswarm.investigation.context.contracts import (
     ContextPolicyVersion,
     ContextSources,
     ContextTaskMaterial,
 )
 from opsswarm.investigation.coordination.tables import InvestigationCoordinationPlanRow
-from opsswarm.investigation.models import InvestigationRequest
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.investigation.tasks.artifact_tables import AgentTaskResultRow
 from opsswarm.investigation.tasks.contracts import TaskAssignment
@@ -26,14 +26,11 @@ from opsswarm.investigation.tasks.evidence_tables import AgentTaskEvidenceRow
 from opsswarm.investigation.tasks.results import TaskResultRecord
 from opsswarm.investigation.tasks.tables import AgentTaskRow, InvestigationRoundRow
 from opsswarm.investigation.workflow_versions import (
-    DYNAMIC_REVIEW_GRAPH_VERSIONS,
-    DYNAMIC_SECOND_ROUND_REVIEW_GRAPH_VERSIONS,
-    DYNAMIC_SECOND_ROUND_SYNTHESIS_GRAPH_VERSIONS,
-    DYNAMIC_THIRD_ROUND_REVIEW_GRAPH_VERSIONS,
-    DYNAMIC_THIRD_ROUND_SYNTHESIS_GRAPH_VERSIONS,
+    DynamicStage,
     is_supported_dynamic_source,
+    supports_stage,
 )
-from opsswarm.investigation.working_summary.contracts import SUMMARY_VERSION
+from opsswarm.investigation.working_summary.contracts import PAGE_SUMMARY_VERSION, SUMMARY_VERSION
 from opsswarm.investigation.working_summary.persistence import validated_summary
 from opsswarm.investigation.working_summary.tables import AgentTaskWorkingSummaryRow
 
@@ -46,7 +43,9 @@ async def load_sources(
     *,
     invocation_index: int = 0,
 ) -> ContextSources:
-    if operation == CallOperation.REVIEW and run.graph_version not in DYNAMIC_REVIEW_GRAPH_VERSIONS:
+    if operation == CallOperation.REVIEW and not supports_stage(
+        run.graph_version, DynamicStage.REVIEW
+    ):
         raise TaskFactConflict(
             "hypothesis_review_context_not_supported",
             "只有当前动态审查图可以预留独立审查上下文",
@@ -76,7 +75,8 @@ async def load_sources(
         raise TaskFactConflict("context_policy_mismatch", "上下文来源与固定图版本不一致")
     if (
         run.context_policy_version == "summary-context-v1"
-        and run.working_summary_policy_version != SUMMARY_VERSION
+        and run.working_summary_policy_version
+        != (PAGE_SUMMARY_VERSION if run.evidence_read_policy is not None else SUMMARY_VERSION)
     ):
         raise TaskFactConflict("context_policy_mismatch", "摘要上下文缺少固定的摘要策略")
     incident = await session.get(IncidentRow, run.incident_id)
@@ -101,11 +101,11 @@ async def load_sources(
                 round_number not in (1, 2, 3)
                 or (
                     round_number == 2
-                    and run.graph_version not in DYNAMIC_SECOND_ROUND_SYNTHESIS_GRAPH_VERSIONS
+                    and not supports_stage(run.graph_version, DynamicStage.SECOND_ROUND_SYNTHESIS)
                 )
                 or (
                     round_number == 3
-                    and run.graph_version not in DYNAMIC_THIRD_ROUND_SYNTHESIS_GRAPH_VERSIONS
+                    and not supports_stage(run.graph_version, DynamicStage.THIRD_ROUND_SYNTHESIS)
                 )
             ):
                 raise TaskFactConflict(
@@ -117,11 +117,11 @@ async def load_sources(
                 round_number not in (1, 2, 3)
                 or (
                     round_number == 2
-                    and run.graph_version not in DYNAMIC_SECOND_ROUND_REVIEW_GRAPH_VERSIONS
+                    and not supports_stage(run.graph_version, DynamicStage.SECOND_ROUND_REVIEW)
                 )
                 or (
                     round_number == 3
-                    and run.graph_version not in DYNAMIC_THIRD_ROUND_REVIEW_GRAPH_VERSIONS
+                    and not supports_stage(run.graph_version, DynamicStage.THIRD_ROUND_REVIEW)
                 )
             ):
                 raise TaskFactConflict(
@@ -215,12 +215,7 @@ async def load_sources(
     return ContextSources(
         run_id=run.id,
         task_id=task_id,
-        request=InvestigationRequest(
-            incident_id=incident.id,
-            service_name=incident.service_name,
-            title=incident.title,
-            started_at=incident.started_at,
-        ),
+        request=request_for_model(incident, run.alert_title_view),
         evidence_policy_version=cast(EvidencePolicyVersion, run.evidence_policy_version),
         tasks=tuple(tasks),
         workflow_version=cast(Literal["v2", "v3"], run.workflow_version),
@@ -228,4 +223,11 @@ async def load_sources(
         round_number=round_number,
         open_hypothesis=open_hypothesis,
         source_synthesis_manifest=source_synthesis_manifest,
+        evidence_history_policy=run.evidence_history_policy,
+        evidence_read_policy=run.evidence_read_policy,
+        summary_input_policy=run.summary_input_policy,
+        synthesis_outcome_policy=run.synthesis_outcome_policy,
+        follow_up_scope_policy=run.follow_up_scope_policy,
+        review_evidence_policy=run.review_evidence_policy,
+        repeat_read_hint_policy=run.repeat_read_hint_policy,
     )

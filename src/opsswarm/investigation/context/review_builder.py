@@ -3,6 +3,25 @@
 import json
 from typing import Literal
 
+from opsswarm.agents.memory.review_summary_facts import (
+    METRIC_STATES_FIELD,
+    SUMMARY_FACTS_FIELD,
+    SUMMARY_FACTS_HINT,
+    project_review_facts,
+    restore_review_facts,
+)
+from opsswarm.agents.memory.summary_projection import (
+    render_root_messages,
+    restore_root_payload,
+    root_view_saves,
+    summary_payload,
+)
+from opsswarm.agents.memory.working_summaries import (
+    WORKING_SUMMARIES_FIELD,
+    read_working_summaries,
+    restore_reports_from_working_summaries,
+    working_summary_materials,
+)
 from opsswarm.investigation.budget.contracts import CallOperation
 from opsswarm.investigation.budget.model_contracts import (
     ModelBudgetPolicy,
@@ -10,26 +29,62 @@ from opsswarm.investigation.budget.model_contracts import (
     TextModelMessage,
 )
 from opsswarm.investigation.budget.model_policy import allocate_input
-from opsswarm.investigation.budget.policy import CallBudgetExceeded
-from opsswarm.investigation.context.catalog import catalog_group
 from opsswarm.investigation.context.contracts import (
     ContextManifest,
     ContextMaterial,
     ContextPacket,
     ContextSources,
 )
-from opsswarm.investigation.context.hashing import content_hash
+from opsswarm.investigation.context.deployment_evidence_view import (
+    DEPLOYMENT_ROOT_REFS_V2,
+    DEPLOYMENT_VIEW_POLICIES,
+    EVIDENCE_VIEW_FIELD,
+    REVIEW_EVIDENCE_PROMPT,
+    REVIEW_EVIDENCE_READ_SCOPE_PROMPT,
+    ReviewEvidencePromptVersion,
+    deployment_evidence_payload,
+    restore_deployment_evidence,
+)
 from opsswarm.investigation.context.prompts import (
     FOLLOW_UP_HYPOTHESIS_REVIEW_PROMPT,
     HYPOTHESIS_REVIEW_PROMPT,
+    REVIEW_READ_SCOPE_HINT,
     THIRD_ROUND_HYPOTHESIS_REVIEW_PROMPT,
 )
+from opsswarm.investigation.context.review_policy import (
+    REVIEW_CLAIM_CITATIONS,
+    REVIEW_EVIDENCE_POLICIES,
+    REVIEW_SUMMARY_FACTS,
+    ReviewClaimCitationsVersion,
+    ReviewSummaryFactsVersion,
+)
+from opsswarm.investigation.context.summary_policy import (
+    PROJECTION_PROMPTS,
+    SUMMARY_INPUT_POLICY,
+    ProjectionPromptVersion,
+)
 from opsswarm.investigation.context.validation import validate_context
+from opsswarm.investigation.review.contracts import FOLLOW_UP_SCOPE_POLICY
 from opsswarm.investigation.synthesis.contracts import OpenHypothesisRecord
 from opsswarm.investigation.tasks.errors import TaskFactConflict
-from opsswarm.investigation.working_summary.contracts import WorkingSummaryRecord
 
+FOLLOW_UP_SCOPE_HINT = (
+    " 补查建议保留完整 question，并在 targets 拆出所有取证目标，包括可能超出权限的目标。"
+    " 每个目标写服务、专业、单一信号、仅针对该目标的问题和时间范围。"
+    " lookback_seconds 是窗口长度，end_offset_seconds 是窗口结束距固定现场截止的秒数。"
+    " 现场只支持订单服务的 fault_lab_events 日志、deployment_changes 变更及固定指标"
+    " http_5xx_ratio、database_pool_saturation、redis_unavailable_ratio。"
+    " 其他信号写出实际所需名称；不要用已有信号代替缺失信号或删去跨服务目标。"
+    " 查到或读到材料仅代表已取证，空结果不能证明服务正常。"
+)
 REVIEW_PROMPT_VERSION: Literal["open-hypothesis-review-v1"] = "open-hypothesis-review-v1"
+CLAIM_CITATION_HINT = (
+    " rationale 中最多三条关键主张各占一行，并可在句末附一条出处，格式为"
+    "“主张句。【证据:证据ID｜属性中的连续原文摘录】”。标记内不换行，摘录取 4 至 120 个字符。"
+    " 仅引用已填在支持或反证列表中的证据。保留原判断、反证和未知，无法逐字引用时省略标记。"
+    " 同一证据 ID 只放一个结构化引用列表。若有直接反驳当前假设的事实，将该 ID 仅列为反证，"
+    " 早先不同时间的信号在理由中说明。"
+)
 FOLLOW_UP_REVIEW_PROMPT_VERSION: Literal["follow-up-open-hypothesis-review-v1"] = (
     "follow-up-open-hypothesis-review-v1"
 )
@@ -71,31 +126,21 @@ class ReviewContextBuilder:
             sources.open_hypothesis.model_dump(mode="json")
         )
         tasks = sorted(sources.tasks, key=lambda task: task.assignment.role.value)
-        summaries: list[WorkingSummaryRecord] = []
-        for task in tasks:
-            try:
-                if task.working_summary is None or task.result is None:
-                    raise ValueError("缺少工作摘要或结果")
-                record = WorkingSummaryRecord.model_validate(
-                    task.working_summary.model_dump(mode="json")
-                )
-                summary = record.summary
-                if (
-                    record.task_id != task.task_id
-                    or record.investigation_run_id != sources.run_id
-                    or record.attempt_id != task.result.attempt_id
-                    or summary.assignment != task.assignment
-                    or summary.report != task.result.result.report
-                    or summary.result_sha256 != content_hash(task.result.result)
-                    or task.evidence.content_sha256 != content_hash(task.evidence.snapshot)
-                    or summary.evidence_catalog != catalog_group(task.evidence)
-                ):
-                    raise ValueError("摘要不匹配当前业务材料")
-            except ValueError:
-                raise TaskFactConflict(
-                    "context_summary_mismatch", "独立审查需要与当前轮次事实一致的工作摘要"
-                ) from None
-            summaries.append(record)
+        review_evidence_policy = sources.review_evidence_policy
+        if review_evidence_policy is not None and (
+            review_evidence_policy not in REVIEW_EVIDENCE_POLICIES
+            or sources.summary_input_policy != SUMMARY_INPUT_POLICY
+        ):
+            raise TaskFactConflict("context_scope_mismatch", "审查证据投影策略不受支持")
+        project_evidence = (
+            sources.round_number == 1 and review_evidence_policy in DEPLOYMENT_VIEW_POLICIES
+        )
+        project_facts = review_evidence_policy == REVIEW_SUMMARY_FACTS
+        summaries = read_working_summaries(
+            tasks,
+            run_id=sources.run_id,
+            mismatch_message="独立审查需要与当前轮次事实一致的工作摘要",
+        )
 
         try:
             if len(supplied.messages) != 2 or tuple(m.role for m in supplied.messages) != (
@@ -106,21 +151,31 @@ class ReviewContextBuilder:
             payload = json.loads(supplied.messages[1].content)
             if not isinstance(payload, dict):
                 raise ValueError("上下文必须是对象")
+            if SUMMARY_FACTS_FIELD in payload or METRIC_STATES_FIELD in payload:
+                if not project_facts:
+                    raise ValueError("审查摘要事实超出固定策略范围")
+                payload = restore_review_facts(
+                    payload,
+                    [summary.model_dump(mode="json") for summary in summaries],
+                    version=REVIEW_SUMMARY_FACTS,
+                )
+            restore_root_payload(
+                payload, run_id=str(sources.run_id), policy=sources.summary_input_policy
+            )
+            if EVIDENCE_VIEW_FIELD in payload:
+                if not project_evidence:
+                    raise ValueError("审查证据视图超出固定策略范围")
+                frozen_evidence = sorted(
+                    (item for task in tasks for item in task.evidence.snapshot.evidence),
+                    key=lambda item: item.evidence_id,
+                )
+                restore_deployment_evidence(
+                    payload, [item.model_dump(mode="json") for item in frozen_evidence]
+                )
             actual_hypothesis = OpenHypothesisRecord.model_validate(payload.pop("open_hypothesis"))
             if actual_hypothesis != hypothesis:
                 raise ValueError("图输入与持久假设不符")
-            if "working_summaries" in payload:
-                if "reports" in payload or not isinstance(payload["working_summaries"], list):
-                    raise ValueError("摘要与独立报告不能同时传入")
-                actual_summaries = [
-                    WorkingSummaryRecord.model_validate(value)
-                    for value in payload.pop("working_summaries")
-                ]
-                if actual_summaries != summaries:
-                    raise ValueError("已组装摘要与持久材料不符")
-                payload["reports"] = [
-                    summary.summary.report.model_dump(mode="json") for summary in summaries
-                ]
+            restore_reports_from_working_summaries(payload, summaries)
             normalized = supplied.model_copy(
                 update={
                     "messages": (
@@ -142,29 +197,24 @@ class ReviewContextBuilder:
                 "context_input_invalid", "无法解析或核对独立审查上下文"
             ) from None
         validated = validate_context(normalized, sources, operation)
-        summary_by_task = {s.task_id: s for s in summaries}
-        base_materials = tuple(
-            ContextMaterial(
-                kind="task_working_summary",
-                material_id=material.material_id,
-                version=summary_by_task[material.material_id].version,
-                content_sha256=summary_by_task[material.material_id].content_sha256,
-                evidence_ids=summary_by_task[material.material_id].summary.read_evidence_ids,
-            )
-            if material.kind == "task_result"
-            else material
-            for material in validated.materials
-        )
+        base_materials = working_summary_materials(validated.materials, summaries)
         source_manifest = sources.source_synthesis_manifest
-        if base_materials != source_manifest.materials:
+        expected_version = (
+            SUMMARY_INPUT_POLICY if sources.summary_input_policy else "summary-context-v1"
+        )
+        if (
+            base_materials != source_manifest.materials
+            or source_manifest.version != expected_version
+        ):
             raise TaskFactConflict(
                 "hypothesis_review_material_mismatch",
                 "独立审查材料与开放假设来源综合调用不一致",
             )
+        evidence = [item.model_dump(mode="json") for item in validated.evidence]
         assembled: dict[str, object] = {
             "incident": sources.request.model_dump(mode="json"),
-            "evidence": [e.model_dump(mode="json") for e in validated.evidence],
-            "working_summaries": [s.model_dump(mode="json") for s in summaries],
+            "evidence": evidence,
+            WORKING_SUMMARIES_FIELD: [s.model_dump(mode="json") for s in summaries],
             "open_hypothesis": hypothesis.model_dump(mode="json"),
             "task_context": {
                 "investigation_run_id": str(sources.run_id),
@@ -177,12 +227,14 @@ class ReviewContextBuilder:
         }
         if supplied.structured_output_method == "json_mode":
             assembled["output_json_schema"] = supplied.output_schema
-        serialized = json.dumps(
-            assembled, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+
+        prompt_version: (
+            ReviewPromptVersion
+            | ProjectionPromptVersion
+            | ReviewEvidencePromptVersion
+            | ReviewSummaryFactsVersion
+            | ReviewClaimCitationsVersion
         )
-        if len(serialized.encode("utf-8")) > 262144:
-            raise CallBudgetExceeded("model_input_too_large")
-        prompt_version: ReviewPromptVersion
         role_version: ReviewRoleVersion
         if sources.round_number == 1:
             prompt = HYPOTHESIS_REVIEW_PROMPT
@@ -198,15 +250,38 @@ class ReviewContextBuilder:
             role_version = "independent-third-round-review-v1"
         else:
             raise TaskFactConflict("context_operation_invalid", "独立审查轮次不受支持")
+        if sources.summary_input_policy is not None:
+            if sources.summary_input_policy != SUMMARY_INPUT_POLICY:
+                raise TaskFactConflict("context_scope_mismatch", "根摘要投影策略不受支持")
+            prompt_version = PROJECTION_PROMPTS[role_version]
+        base_prompt = prompt
+        prompt, root = summary_payload(
+            assembled, prompt, run_id=str(sources.run_id), policy=sources.summary_input_policy
+        )
+        if project_evidence:
+            prompt_version = REVIEW_EVIDENCE_PROMPT
+            if review_evidence_policy == DEPLOYMENT_ROOT_REFS_V2:
+                prompt_version = REVIEW_EVIDENCE_READ_SCOPE_PROMPT
+                prompt += REVIEW_READ_SCOPE_HINT
+            prompt, root = deployment_evidence_payload(prompt, root)
+        if project_facts:
+            prompt_version = REVIEW_SUMMARY_FACTS
+            facts = project_review_facts(assembled, version=REVIEW_SUMMARY_FACTS)
+            facts_prompt = base_prompt + SUMMARY_FACTS_HINT
+            if root_view_saves(prompt, root, facts_prompt, facts):
+                prompt, root = facts_prompt, facts
+        if review_evidence_policy == REVIEW_CLAIM_CITATIONS:
+            prompt_version = REVIEW_CLAIM_CITATIONS
+            prompt += CLAIM_CITATION_HINT
+        if sources.follow_up_scope_policy == FOLLOW_UP_SCOPE_POLICY:
+            prompt += FOLLOW_UP_SCOPE_HINT
         model_input = ModelInput(
-            messages=(
-                TextModelMessage(role="system", content=prompt),
-                TextModelMessage(role="user", content=serialized),
-            ),
+            messages=render_root_messages(prompt, root),
             output_schema=supplied.output_schema,
             tool_schema=supplied.tool_schema,
             structured_output_method=supplied.structured_output_method,
         )
+
         materials = base_materials + (
             ContextMaterial(
                 kind="open_hypothesis",
@@ -219,7 +294,7 @@ class ReviewContextBuilder:
         return ContextPacket(
             model_input=model_input,
             manifest=ContextManifest(
-                version="summary-context-v1",
+                version=expected_version,
                 investigation_run_id=sources.run_id,
                 task_id=None,
                 role="reviewer",

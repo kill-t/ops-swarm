@@ -369,6 +369,10 @@ const telemetryModes = computed<TelemetryDisplay[]>(() => {
           </div>
         </article>
       </section>
+      <details class="raw-record">
+        <summary>查看完整评测数据</summary>
+        <pre>{{ JSON.stringify(run, null, 2) }}</pre>
+      </details>
     </template>
   </main>
 </template>

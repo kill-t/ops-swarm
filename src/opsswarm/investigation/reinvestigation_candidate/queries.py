@@ -18,6 +18,7 @@ from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.investigation.reinvestigation.tables import CandidateReinvestigationRow
 from opsswarm.investigation.reinvestigation_candidate.context import build_packet
 from opsswarm.investigation.reinvestigation_candidate.contracts import (
+    OPERATION,
     POLICY_VERSION,
     ReflowCandidateAttempt,
     ReflowCandidateError,
@@ -54,7 +55,7 @@ async def validate_call_binding(
         or owner.investigation_run_id != job.investigation_run_id
         or call.investigation_run_id != job.investigation_run_id
         or call.investigation_attempt_id != source.parent_attempt_id
-        or call.operation != "evaluate_reinvestigation_candidate"
+        or call.operation != OPERATION
         or call.kind != "model"
         or call.human_review_attempt_id is not None
         or call.candidate_attempt_id is not None

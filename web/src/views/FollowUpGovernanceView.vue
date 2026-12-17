@@ -34,7 +34,7 @@ onUnmounted(() => store.clear());
         <h1>改进行动治理中心</h1>
         <p>跨事故查看未完成责任项；完成动作仍需回到具体事故复盘上下文。</p>
       </div>
-      <span>READ ONLY INDEX</span>
+      <span>只读索引</span>
     </header>
 
     <form class="governance-filters" @submit.prevent="applyFilters">

@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any, Literal, Self, cast
 
+from httpx2 import AsyncClient
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_openai import ChatOpenAI
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
@@ -15,17 +16,24 @@ ThinkingMode = Literal["provider_default", "enabled", "disabled"]
 StructuredOutputMethod = Literal["function_calling", "json_mode", "json_schema"]
 
 
-class LlmSettings(BaseSettings):
+class ModelIdentitySettings(BaseSettings):
+    """供控制面与 Worker 读取的公开模型配置。"""
+
+    model_config = SettingsConfigDict(env_prefix="LLM_", extra="ignore")
+
+    model: str = ""
+    structured_output_method: StructuredOutputMethod = "json_schema"
+
+
+class LlmSettings(ModelIdentitySettings):
     """仅从 LLM_ 前缀环境变量读取 OpenAI 兼容接口配置。"""
 
     model_config = SettingsConfigDict(env_prefix="LLM_", extra="ignore")
 
     api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
-    model: str = ""
     base_url: str | None = None
     temperature: float = Field(default=0, ge=0, le=2)
     thinking_mode: ThinkingMode = "provider_default"
-    structured_output_method: StructuredOutputMethod = "json_schema"
 
     @field_validator("base_url", mode="before")
     @classmethod
@@ -122,8 +130,9 @@ def create_openai_compatible_model(
     *,
     callbacks: Sequence[BaseCallbackHandler] = (),
     disable_retries: bool = False,
+    http_async_client: AsyncClient | None = None,
 ) -> ChatOpenAI:
-    """创建模型适配器但不发起网络请求。"""
+    """创建模型适配器，显式传入的连接池由调用方管理。"""
 
     return ChatOpenAI(
         api_key=settings.api_key,
@@ -133,6 +142,7 @@ def create_openai_compatible_model(
         callbacks=list(callbacks),
         max_retries=0 if disable_retries else None,
         n=1 if disable_retries else None,
+        http_async_client=http_async_client,
         extra_body=_thinking_extra_body(settings),
     )
 

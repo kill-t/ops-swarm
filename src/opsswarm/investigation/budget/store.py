@@ -17,6 +17,7 @@ from opsswarm.investigation.budget.contracts import (
     CallReservationRecord,
 )
 from opsswarm.investigation.budget.identity import reservation_key
+from opsswarm.investigation.budget.model_assembly import ModelAssembly
 from opsswarm.investigation.budget.model_contracts import (
     ModelAllocation,
     ModelBudgetPolicy,
@@ -35,15 +36,22 @@ from opsswarm.investigation.budget.policy import (
     require_capacity,
 )
 from opsswarm.investigation.budget.tables import CallReservationRow
+from opsswarm.investigation.budget.usage_persistence import save_reported_usage_details
 from opsswarm.investigation.context.contracts import ContextManifest
 from opsswarm.investigation.context.reservation import validate_context_reservation
 from opsswarm.investigation.loop.contracts import AnyModelInput, CallResult, ToolRequest
-from opsswarm.investigation.loop.ledger import validate_call_result, validate_tool_request
+from opsswarm.investigation.loop.ledger import (
+    validate_call_result,
+    validate_tool_repetition,
+    validate_tool_request,
+)
 from opsswarm.investigation.persistence.lease import (
     active_investigation_transaction,
     normalized_now,
 )
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
+from opsswarm.investigation.review.policy import ReviewEvidenceConflict
+from opsswarm.investigation.synthesis.policy import SynthesisEvidenceConflict
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 from opsswarm.investigation.tasks.tables import AgentTaskAttemptRow, AgentTaskRow
 
@@ -115,6 +123,7 @@ class CallBudgetStore:
         task_id: UUID | None = None,
         task_attempt_id: UUID | None = None,
         model_input: AnyModelInput | None = None,
+        model_assembly: ModelAssembly | None = None,
         prompt_version: str | None = None,
         context_manifest: ContextManifest | None = None,
         invocation_index: int = 0,
@@ -200,6 +209,11 @@ class CallBudgetStore:
             )
             request_data = tool_request.model_dump(mode="json") if tool_request else None
             manifest_data = context_manifest.model_dump(mode="json") if context_manifest else None
+            assembly_data = (
+                model_assembly.model_dump(mode="json", exclude={"sha256"})
+                if model_assembly
+                else None
+            )
             records = list(
                 await session.scalars(
                     select(CallReservationRow)
@@ -216,6 +230,8 @@ class CallBudgetStore:
                     raise TaskFactConflict("tool_input_replay_conflict", "同一读取不能改写参数")
                 if existing.context_manifest != manifest_data:
                     raise TaskFactConflict("context_replay_conflict", "同一预留不能改写上下文清单")
+                if existing.model_assembly is not None and existing.model_assembly != assembly_data:
+                    raise TaskFactConflict("assembly_replay_conflict", "同一预留不能改写模型装配")
                 if existing.model_allocation != (
                     allocation.model_dump(mode="json") if allocation else None
                 ):
@@ -227,6 +243,7 @@ class CallBudgetStore:
                     False,
                     remaining_time(policy, run.started_at, normalized_now(self._clock)),
                 )
+            validate_tool_repetition(run, records, task_id, task_attempt_id, tool_request)
             require_capacity(
                 policy,
                 operation,
@@ -265,6 +282,7 @@ class CallBudgetStore:
                 reserved_at=now,
                 finished_at=None,
                 model_input=model_input.model_dump(mode="json") if model_input else None,
+                model_assembly=assembly_data,
                 model_allocation=allocation.model_dump(mode="json") if allocation else None,
                 model_usage=None,
                 context_manifest=manifest_data,
@@ -291,6 +309,7 @@ class CallBudgetStore:
     ) -> CallReservationRecord:
         if (status == "succeeded") != (error_code is None):
             raise ValueError("调用结算状态与错误码不一致")
+        rejection: ReviewEvidenceConflict | SynthesisEvidenceConflict | None = None
         async with active_investigation_transaction(
             self._factory, run_id, lease_token, self._clock
         ) as (session, parent, _, run, now):
@@ -324,10 +343,21 @@ class CallBudgetStore:
                 ):
                     raise TaskFactConflict("call_settlement_conflict", "调用已保存另一种结算结果")
             else:
-                await validate_call_result(session, run, row, status, call_result)
+                try:
+                    await validate_call_result(session, run, row, status, call_result)
+                except (ReviewEvidenceConflict, SynthesisEvidenceConflict) as error:
+                    # 回复已到达，须先保存确定性拒绝和实报用量，再终止父流程。
+                    rejection = error
+                    status = "failed"
+                    error_code = error.code
+                    result_data = None
                 row.status = status
                 row.error_code = error_code
                 row.finished_at = now
                 row.model_usage = usage_data
                 row.call_result = result_data
-            return CallReservationRecord.model_validate(row, from_attributes=True)
+                await save_reported_usage_details(session, row.id, model_usage)
+            record = CallReservationRecord.model_validate(row, from_attributes=True)
+        if rejection is not None:
+            raise rejection
+        return record

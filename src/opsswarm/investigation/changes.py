@@ -34,6 +34,7 @@ from opsswarm.investigation.errors import (
     UnsupportedInvestigationTarget,
 )
 from opsswarm.investigation.models import EvidenceKind, EvidenceObservation
+from opsswarm.investigation.response_body import read_evidence_body
 from opsswarm.observation_window import ObservationWindow
 
 DEFAULT_CHANGE_BASE_URL = "http://127.0.0.1:18002"
@@ -291,13 +292,27 @@ class ChangeApiOnlyInvestigationDataSource:
         path: Literal["/api/v1/changes", "/api/v1/changes/window"] = "/api/v1/changes",
     ) -> bytes:
         try:
-            with httpx2.Client(
-                base_url=self._settings.change_base_url,
-                timeout=self._settings.request_timeout_seconds,
-                transport=self._transport,
-                trust_env=False,
-            ) as client:
-                response = client.get(path, params=params)
+            with (
+                httpx2.Client(
+                    base_url=self._settings.change_base_url,
+                    timeout=self._settings.request_timeout_seconds,
+                    transport=self._transport,
+                    trust_env=False,
+                ) as client,
+                client.stream("GET", path, params=params) as response,
+            ):
+                if not 200 <= response.status_code < 300:
+                    raise InvestigationDataSourceFailure(
+                        error_code="change_unexpected_status",
+                        message="变更调查查询返回了非预期状态",
+                        http_status=response.status_code,
+                    )
+                return read_evidence_body(
+                    response,
+                    limit=MAX_RESPONSE_BYTES,
+                    source_code="change",
+                    source_label="变更调查",
+                )
         except httpx2.TimeoutException as error:
             raise InvestigationDataSourceFailure(
                 error_code="change_query_timeout",
@@ -308,19 +323,6 @@ class ChangeApiOnlyInvestigationDataSource:
                 error_code="change_query_unavailable",
                 message="变更调查查询不可用",
             ) from error
-        if not 200 <= response.status_code < 300:
-            raise InvestigationDataSourceFailure(
-                error_code="change_unexpected_status",
-                message="变更调查查询返回了非预期状态",
-                http_status=response.status_code,
-            )
-        payload = response.content
-        if len(payload) > MAX_RESPONSE_BYTES:
-            raise InvestigationDataSourceFailure(
-                error_code="change_response_too_large",
-                message="变更调查响应超过允许大小",
-            )
-        return payload
 
     def _get_runtime_inventory(
         self,
@@ -328,13 +330,28 @@ class ChangeApiOnlyInvestigationDataSource:
         request_time: datetime,
     ) -> RuntimeInventoryResponse | None:
         try:
-            with httpx2.Client(
-                base_url=self._settings.runtime_base_url,
-                timeout=self._settings.request_timeout_seconds,
-                transport=self._runtime_transport,
-                trust_env=False,
-            ) as client:
-                response = client.get("/api/v1/runtime-inventory")
+            with (
+                httpx2.Client(
+                    base_url=self._settings.runtime_base_url,
+                    timeout=self._settings.request_timeout_seconds,
+                    transport=self._runtime_transport,
+                    trust_env=False,
+                ) as client,
+                client.stream("GET", "/api/v1/runtime-inventory") as response,
+            ):
+                status = response.status_code
+                if status != 503 and not 200 <= status < 300:
+                    raise InvestigationDataSourceFailure(
+                        error_code="runtime_inventory_unexpected_status",
+                        message="运行清单查询返回了非预期状态",
+                        http_status=status,
+                    )
+                payload = read_evidence_body(
+                    response,
+                    limit=MAX_RUNTIME_INVENTORY_RESPONSE_BYTES,
+                    source_code="runtime_inventory",
+                    source_label="运行清单",
+                )
         except httpx2.TimeoutException as error:
             raise InvestigationDataSourceFailure(
                 error_code="runtime_inventory_timeout",
@@ -345,13 +362,7 @@ class ChangeApiOnlyInvestigationDataSource:
                 error_code="runtime_inventory_unavailable",
                 message="运行清单查询不可用",
             ) from error
-        payload = response.content
-        if len(payload) > MAX_RUNTIME_INVENTORY_RESPONSE_BYTES:
-            raise InvestigationDataSourceFailure(
-                error_code="runtime_inventory_response_too_large",
-                message="运行清单响应超过允许大小",
-            )
-        if response.status_code == 503:
+        if status == 503:
             try:
                 RuntimeInventoryUnavailableResponse.model_validate_json(payload)
             except (ValidationError, ValueError) as error:
@@ -360,12 +371,6 @@ class ChangeApiOnlyInvestigationDataSource:
                     message="运行清单禁用响应不符合精确契约",
                 ) from error
             return None
-        if not 200 <= response.status_code < 300:
-            raise InvestigationDataSourceFailure(
-                error_code="runtime_inventory_unexpected_status",
-                message="运行清单查询返回了非预期状态",
-                http_status=response.status_code,
-            )
         try:
             inventory = RuntimeInventoryResponse.model_validate_json(payload)
         except (ValidationError, ValueError) as error:

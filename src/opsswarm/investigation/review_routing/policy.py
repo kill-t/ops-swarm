@@ -1,12 +1,16 @@
 """把独立审查编译为有限、可解释的确定性路由。"""
 
+from dataclasses import dataclass
+
 from opsswarm.investigation.coordination.contracts import CoordinationPolicy
 from opsswarm.investigation.review.contracts import HypothesisReview
 from opsswarm.investigation.review_routing.contracts import (
+    BUDGET_ROUTING_RULE_VERSION,
     ReviewRoute,
     ReviewRouteReason,
     ReviewRoutingDecision,
 )
+from opsswarm.investigation.review_routing.scope import FollowUpScope
 from opsswarm.investigation.synthesis.contracts import OpenHypothesis
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 
@@ -18,6 +22,7 @@ def compile_review_routing_decision(
     policy: CoordinationPolicy,
     round_number: int,
     existing_task_count: int,
+    follow_up_scope: FollowUpScope | None = None,
 ) -> ReviewRoutingDecision:
     """按证据异议和冻结任务容量决定下一路径，但不执行该路径。"""
 
@@ -48,7 +53,14 @@ def compile_review_routing_decision(
     if review.competing_explanations:
         reasons.append("competing_explanations_present")
 
-    suggestions = review.follow_up_suggestions
+    if follow_up_scope and follow_up_scope.has_uncovered_targets:
+        reasons.append("follow_up_scope_uncovered")
+
+    suggestions = (
+        follow_up_scope.executable_suggestions()
+        if follow_up_scope
+        else review.follow_up_suggestions
+    )
     remaining_rounds = policy.max_rounds - round_number
     remaining_task_slots = policy.max_total_tasks - existing_task_count
     route: ReviewRoute
@@ -95,4 +107,39 @@ def compile_review_routing_decision(
         remaining_task_slots=remaining_task_slots,
         suggested_task_count=len(suggestions),
         follow_up_suggestions=suggestions,
+        follow_up_scope=follow_up_scope,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class FollowUpBudget:
+    model_calls: int
+    tool_calls: int
+    tool_calls_per_task: int
+    output_tokens: int
+    output_limit_per_call: int
+
+
+def apply_follow_up_budget(
+    decision: ReviewRoutingDecision, budget: FollowUpBudget
+) -> ReviewRoutingDecision:
+    if decision.route != "follow_up":
+        return decision
+    # 每项补查给一次采集和读取留出工具槽位，另保留根综合和审查各一次。
+    task_calls = 2 * decision.suggested_task_count
+    model_calls = task_calls + 2
+    if (
+        budget.model_calls >= model_calls
+        and budget.tool_calls >= task_calls
+        and budget.tool_calls_per_task >= 2
+        and budget.output_tokens >= model_calls * budget.output_limit_per_call
+    ):
+        return decision
+    return ReviewRoutingDecision.model_validate(
+        decision.model_dump()
+        | {
+            "route": "await_human",
+            "rule_version": BUDGET_ROUTING_RULE_VERSION,
+            "reason_codes": (*decision.reason_codes[:-1], "follow_up_budget_insufficient"),
+        }
     )

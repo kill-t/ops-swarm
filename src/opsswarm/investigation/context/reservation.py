@@ -76,7 +76,13 @@ async def validate_context_reservation(
     ):
         if not isinstance(model_input, LoopModelInput) or task_attempt_id is None:
             raise TaskFactConflict("context_required", "新策略专业模型必须提供完整循环输入")
-        history = await saved_history(session, run.id, task_attempt_id, invocation_index)
+        history = await saved_history(
+            session,
+            run.id,
+            task_attempt_id,
+            invocation_index,
+            correction_policy=run.specialist_correction_policy,
+        )
         fixed_catalog = (
             await saved_runbook_catalog(session, run.id, task_id)
             if run.context_policy_version == "runbook-read-v1"
@@ -85,8 +91,10 @@ async def validate_context_reservation(
         expected = build_loop_context(
             sources,
             policy,
-            history,
+            history.messages,
             fixed_runbook_catalog=fixed_catalog,
+            correction=history.correction,
+            guard_preview_gain=history.guard_preview_gain,
         )
     else:
         if not isinstance(model_input, ModelInput):

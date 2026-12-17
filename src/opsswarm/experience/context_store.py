@@ -19,6 +19,7 @@ from opsswarm.experience.store import utc_now
 from opsswarm.experience.tables import ExperienceCandidateRow, ExperienceJobRow
 from opsswarm.incidents.persistence.tables import IncidentRow
 from opsswarm.investigation.budget.tables import CallReservationRow
+from opsswarm.investigation.coordination.contracts import coordination_prompt_version
 from opsswarm.investigation.models import InvestigationDataSourceMode
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.investigation.tasks.errors import TaskFactConflict
@@ -234,7 +235,8 @@ def _validate_first_call(
         or manifest.get("task_id") is not None
         or manifest.get("role") != "coordinator"
         or manifest.get("role_version") != "dynamic-coordinator-experience-v1"
-        or manifest.get("prompt_version") != "coordination-experience-plan-v1"
+        or manifest.get("prompt_version")
+        != coordination_prompt_version(experience=True, policy=run.coordination_input_policy)
         or manifest.get("workflow_version") != "v3"
         or manifest.get("tool_names") != []
         or (

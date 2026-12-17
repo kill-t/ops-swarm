@@ -1,12 +1,10 @@
 """完整来源及持久动作事件的历史重建，不要求事故永远保持当时状态。"""
 
-from collections.abc import Callable
-from datetime import datetime
-
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from opsswarm.approval.conditions.queries import raw_content_hash
+from opsswarm.execution.release_jobs.contracts import ExecutionJobView
 from opsswarm.incidents.convergence.contracts import (
     ConvergenceContent,
     ConvergenceError,
@@ -19,18 +17,25 @@ from opsswarm.incidents.persistence.tables import AlertRow, IncidentEventRow
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.investigation.settlement.queries import read_settlement_sources
+from opsswarm.verification.candidate.contracts import RecoveryView
 
 
 async def read_convergence(
     session: AsyncSession,
     run: InvestigationRunRow,
     row: CandidateIncidentConvergenceRow,
-    *,
-    clock: Callable[[], datetime],
 ) -> ConvergenceRecord:
+    return (await read_convergence_sources(session, run, row))[0]
+
+
+async def read_convergence_sources(
+    session: AsyncSession,
+    run: InvestigationRunRow,
+    row: CandidateIncidentConvergenceRow,
+) -> tuple[ConvergenceRecord, RecoveryView, ExecutionJobView]:
     try:
         content = ConvergenceContent.model_validate(row.content)
-        settlement, recovery = await read_settlement_sources(session, run, clock=clock)
+        settlement, recovery, execution = await read_settlement_sources(session, run)
         alert = (
             None
             if content.latest_alert_id is None
@@ -54,10 +59,26 @@ async def read_convergence(
             latest_alert_ingested_at=content.latest_alert_ingested_at,
             now=content.created_at,
         )
+        if content != expected:
+            raise ValueError("收敛决定与原来源不一致")
+    except (ValueError, TypeError) as error:
+        raise ConvergenceError(
+            "candidate_convergence_integrity_violation", "事故收敛历史无法重建"
+        ) from error
+    return await validate_convergence_projection(session, run, row, content), recovery, execution
+
+
+async def validate_convergence_projection(
+    session: AsyncSession,
+    run: InvestigationRunRow,
+    row: CandidateIncidentConvergenceRow,
+    content: ConvergenceContent,
+) -> ConvergenceRecord:
+    """用已验证的决定核对实际写入的收敛、事故事件及槽位。"""
+    try:
         if (
             row.investigation_run_id != run.id
             or row.incident_id != run.incident_id
-            or content != expected
             or content.created_at != row.created_at
             or row.content_sha256 != content_hash(content)
             or row.content_sha256 != raw_content_hash(row.content)

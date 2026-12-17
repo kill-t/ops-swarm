@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import Field, field_validator, model_validator
 
 from opsswarm.evaluation.errors import EvaluationReportMismatch
+from opsswarm.evaluation.integrity import validate_benchmark_report_consistency
 from opsswarm.evaluation.metadata import EvaluationExperimentSpec, EvaluationRunTelemetry
 from opsswarm.evaluation.models import (
     InvestigationAggregateDelta,
@@ -16,7 +17,6 @@ from opsswarm.evaluation.models import (
     InvestigationEvaluationDataset,
     StrictEvaluationModel,
 )
-from opsswarm.evaluation.runner import validate_benchmark_report_consistency
 
 
 class EvaluationRunSubmission(StrictEvaluationModel):

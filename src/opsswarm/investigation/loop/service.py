@@ -2,6 +2,7 @@
 
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from opsswarm.investigation.budget.contracts import CallOperation
@@ -10,13 +11,20 @@ from opsswarm.investigation.budget.queries import CallBudgetQueries
 from opsswarm.investigation.budget.tables import CallReservationRow
 from opsswarm.investigation.context.contracts import ContextPacket
 from opsswarm.investigation.context.evidence_contracts import EvidenceReadRequest
+from opsswarm.investigation.context.evidence_pages import PAGE_READ_POLICY, render_evidence
 from opsswarm.investigation.context.evidence_reader import ContextEvidenceReader
 from opsswarm.investigation.context.loading import load_sources
 from opsswarm.investigation.loop.context import build_loop_context
 from opsswarm.investigation.loop.contracts import (
     AssistantMessage,
     LoopModelResult,
+    PagedReadEvidenceArguments,
     ReadEvidenceArguments,
+)
+from opsswarm.investigation.loop.correction import (
+    CORRECTION_REASONS,
+    CorrectionReason,
+    allowed_correction,
 )
 from opsswarm.investigation.loop.history import saved_history, saved_runbook_catalog
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
@@ -44,7 +52,13 @@ class EvidenceLoopService:
             if run is None:
                 raise TaskFactConflict("context_scope_mismatch", "运行不存在")
             sources = await load_sources(session, run, operation, task_id)
-            history = await saved_history(session, run.id, attempt_id, invocation_index)
+            history = await saved_history(
+                session,
+                run.id,
+                attempt_id,
+                invocation_index,
+                correction_policy=run.specialist_correction_policy,
+            )
             fixed_catalog = (
                 await saved_runbook_catalog(session, run.id, task_id)
                 if run.context_policy_version == "runbook-read-v1"
@@ -53,9 +67,27 @@ class EvidenceLoopService:
             return build_loop_context(
                 sources,
                 policy,
-                history,
+                history.messages,
                 fixed_runbook_catalog=fixed_catalog,
+                correction=history.correction,
+                guard_preview_gain=history.guard_preview_gain,
             )
+
+    async def can_correct(self, task_id: UUID, reason: CorrectionReason) -> bool:
+        async with self._factory() as session:
+            run = await session.get(InvestigationRunRow, self._run_id)
+            if run is None or allowed_correction(run.specialist_correction_policy, reason) is None:
+                return False
+            rejected = await session.scalar(
+                select(CallReservationRow.id)
+                .where(
+                    CallReservationRow.investigation_run_id == self._run_id,
+                    CallReservationRow.task_id == task_id,
+                    CallReservationRow.error_code.in_(CORRECTION_REASONS),
+                )
+                .limit(1)
+            )
+            return rejected is None
 
     async def read(self, call_id: UUID, task_id: UUID, arguments: ReadEvidenceArguments) -> str:
         reader = ContextEvidenceReader(
@@ -72,6 +104,28 @@ class EvidenceLoopService:
             )
         )
         return detail.model_dump_json()
+
+    async def read_page(
+        self, call_id: UUID, task_id: UUID, arguments: PagedReadEvidenceArguments
+    ) -> str:
+        async with self._factory() as session:
+            run = await session.get(InvestigationRunRow, self._run_id)
+            if run is None or run.evidence_read_policy != PAGE_READ_POLICY:
+                raise TaskFactConflict("evidence_page_not_allowed", "当前运行没有分页读取权限")
+        reader = ContextEvidenceReader(
+            run_id=self._run_id,
+            call_id=call_id,
+            calls=CallBudgetQueries(self._factory),
+            tasks=CollaborationQueries(self._factory),
+        )
+        detail = await reader.read(
+            EvidenceReadRequest(
+                task_id=task_id,
+                evidence_id=arguments.evidence_id,
+                snapshot_sha256=arguments.snapshot_sha256,
+            )
+        )
+        return render_evidence(detail, arguments.offset).model_dump_json()
 
     async def read_runbook(
         self,

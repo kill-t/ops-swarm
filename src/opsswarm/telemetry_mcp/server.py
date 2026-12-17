@@ -18,6 +18,7 @@ from starlette.applications import Starlette
 from opsswarm.investigation.errors import InvestigationDataSourceFailure
 from opsswarm.investigation.loki import LokiOnlyInvestigationDataSource
 from opsswarm.investigation.models import EvidenceObservation
+from opsswarm.investigation.source_failure_classification import classify_source_failure
 from opsswarm.observation_window import ObservationWindow
 from opsswarm.telemetry_mcp.contracts import (
     CONTRACT_VERSION,
@@ -198,16 +199,11 @@ def create_server(source: WindowedLogSource | None = None) -> MCPServer[None]:
                 is_error=False,
             )
         except InvestigationDataSourceFailure as error:
-            retryable = error.error_code in {
-                "loki_query_timeout",
-                "loki_query_unavailable",
-                "loki_unexpected_status",
-            }
             return _failure(
                 request,
                 code="telemetry_source_unavailable",
                 message="日志数据源暂时不可用",
-                retryable=retryable,
+                retryable=classify_source_failure(error).retryable,
             )
         except ValueError:
             return _failure(

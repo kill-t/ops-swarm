@@ -9,7 +9,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from opsswarm.execution.release.observer import utc_now
-from opsswarm.execution.release_jobs.store import lock_parent
 from opsswarm.identity.models import OperatorAccessError, OperatorPrincipal, require_permission
 from opsswarm.identity.tables import OperatorAuthorizationRow
 from opsswarm.incidents.convergence.contracts import ConvergenceError
@@ -17,6 +16,7 @@ from opsswarm.incidents.convergence.queries import read_convergence
 from opsswarm.incidents.convergence.tables import CandidateIncidentConvergenceRow
 from opsswarm.incidents.persistence.tables import IncidentRow
 from opsswarm.investigation.budget.queries import read_budget_snapshot
+from opsswarm.investigation.candidate.locking import lock_candidate_parent
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.human_wait.contracts import HumanWaitError
 from opsswarm.investigation.human_wait.state import lock_wait_run
@@ -143,7 +143,7 @@ class CandidateReinvestigationStore:
                     )
                 )
                 if settlement is not None:
-                    run = await lock_parent(session, run_id, settlement.candidate_job_id)
+                    run = await lock_candidate_parent(session, run_id, settlement.candidate_job_id)
                 now = self._check(principal)
                 row = await session.scalar(
                     select(CandidateReinvestigationRow).where(
@@ -171,9 +171,7 @@ class CandidateReinvestigationStore:
                             "reinvestigation_source_not_found", "运行尚无候选事故收敛决定", 404
                         )
                     try:
-                        convergence = await read_convergence(
-                            session, run, source, clock=self._clock
-                        )
+                        convergence = await read_convergence(session, run, source)
                     except ConvergenceError as error:
                         raise ReinvestigationError(
                             "reinvestigation_integrity_violation", "回流收敛来源无法完整重建"

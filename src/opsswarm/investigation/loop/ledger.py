@@ -7,6 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from opsswarm.investigation.budget.contracts import CallOperation
 from opsswarm.investigation.budget.tables import CallReservationRow
 from opsswarm.investigation.context.evidence_contracts import ContextEvidenceDetail
+from opsswarm.investigation.context.evidence_pages import (
+    PAGE_BYTES,
+    PAGE_READ_POLICY,
+    parse_evidence_result,
+    render_evidence,
+)
 from opsswarm.investigation.context.loading import load_sources
 from opsswarm.investigation.coordination.contracts import (
     CoordinationModelInput,
@@ -19,20 +25,34 @@ from opsswarm.investigation.loop.contracts import (
     EvidenceToolRequest,
     LoopModelResult,
     LoopToolResult,
+    PagedReadEvidenceArguments,
     ReadEvidenceArguments,
     RunbookToolRequest,
     ToolRequest,
 )
-from opsswarm.investigation.loop.history import saved_history as saved_history
+from opsswarm.investigation.loop.history import saved_history
 from opsswarm.investigation.loop.policy import conflict, require_result_size, validate_model_result
+from opsswarm.investigation.loop.repetition import (
+    EVIDENCE_REPEAT_POLICY,
+    PAGE_REPEAT_POLICY,
+    require_repeat_capacity,
+)
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
-from opsswarm.investigation.review.contracts import ReviewModelResult
+from opsswarm.investigation.review.contracts import FOLLOW_UP_SCOPE_POLICY, ReviewModelResult
 from opsswarm.investigation.review.policy import validate_review_evidence
 from opsswarm.investigation.runbooks.contracts import RunbookReadDetail
 from opsswarm.investigation.runbooks.reader import RunbookReader
+from opsswarm.investigation.synthesis.abstention import (
+    SYNTHESIS_OUTCOME_POLICY,
+    SynthesisAbstentionResult,
+)
 from opsswarm.investigation.synthesis.contracts import SynthesisModelResult
-from opsswarm.investigation.synthesis.policy import validate_proposal_evidence
+from opsswarm.investigation.synthesis.policy import (
+    validate_abstention_evidence,
+    validate_proposal_evidence,
+)
 from opsswarm.investigation.tasks.tables import AgentTaskAttemptRow, AgentTaskRow
+from opsswarm.investigation.working_summary.hashing import canonical_json_bytes
 
 EVIDENCE_READ_OPERATIONS = frozenset(
     (
@@ -49,6 +69,35 @@ RUNBOOK_READ_OPERATIONS = frozenset(
     )
 )
 READ_OPERATIONS = EVIDENCE_READ_OPERATIONS | RUNBOOK_READ_OPERATIONS
+
+
+def validate_tool_repetition(
+    run: InvestigationRunRow,
+    records: list[CallReservationRow],
+    task_id: UUID | None,
+    attempt_id: UUID | None,
+    request: ToolRequest | None,
+) -> None:
+    """父锁内只计同尝试已准入的证据读取，幂等重放由调用方提前返回。"""
+
+    if run.evidence_repeat_policy is None:
+        return
+    if run.evidence_repeat_policy not in (EVIDENCE_REPEAT_POLICY, PAGE_REPEAT_POLICY):
+        raise conflict("不支持的证据重复准入策略")
+    if not isinstance(request, EvidenceToolRequest):
+        return
+    previous = (
+        EvidenceToolRequest.model_validate(row.tool_request).arguments
+        for row in records
+        if row.kind == "tool"
+        and row.operation in EVIDENCE_READ_OPERATIONS
+        and row.investigation_run_id == run.id
+        and row.task_id == task_id
+        and row.task_attempt_id == attempt_id
+    )
+    require_repeat_capacity(
+        request.arguments, previous, paged=run.evidence_repeat_policy == PAGE_REPEAT_POLICY
+    )
 
 
 async def validate_tool_request(
@@ -100,14 +149,45 @@ async def validate_tool_request(
     sources = await load_sources(session, run, operation, task_id)
     record = sources.tasks[0].evidence
     if isinstance(request, EvidenceToolRequest):
+        is_page = isinstance(request.arguments, PagedReadEvidenceArguments)
+        expected_name = "read_evidence_page" if is_page else "read_evidence"
+        argument_type = PagedReadEvidenceArguments if is_page else ReadEvidenceArguments
+        evidence = next(
+            (
+                item
+                for item in record.snapshot.evidence
+                if item.evidence_id == request.arguments.evidence_id
+            ),
+            None,
+        )
         if (
-            call.name != "read_evidence"
-            or ReadEvidenceArguments.model_validate(call.args) != request.arguments
+            call.name != expected_name
+            or argument_type.model_validate(call.args) != request.arguments
             or request.arguments.snapshot_sha256 != record.content_sha256
-            or request.arguments.evidence_id
-            not in {e.evidence_id for e in record.snapshot.evidence}
+            or evidence is None
+            or (is_page and run.evidence_read_policy != PAGE_READ_POLICY)
+            or (
+                not is_page
+                and run.evidence_read_policy == PAGE_READ_POLICY
+                and evidence is not None
+                and len(canonical_json_bytes(evidence.attributes)) > PAGE_BYTES
+            )
         ):
             raise conflict("读取超出本任务目录或快照版本不一致")
+        if isinstance(request.arguments, PagedReadEvidenceArguments):
+            assert evidence is not None
+            render_evidence(
+                ContextEvidenceDetail(
+                    investigation_run_id=run.id,
+                    call_id=request.source_call_id,
+                    task_id=record.task_id,
+                    version=record.snapshot.version,
+                    snapshot_id=record.snapshot.evidence_snapshot_id,
+                    snapshot_sha256=record.content_sha256,
+                    evidence=evidence,
+                ),
+                request.arguments.offset,
+            )
     else:
         if call.name != "read_runbook" or call.args != request.arguments.model_dump(mode="json"):
             raise conflict("手册参数与持久模型请求不一致")
@@ -159,8 +239,8 @@ async def validate_call_result(
                 raise conflict("旧工作流综合调用不允许保存开放假设")
             return
         if status == "succeeded":
-            if not isinstance(result, SynthesisModelResult):
-                raise conflict("动态综合成功结算必须保存开放假设提案")
+            if not isinstance(result, (SynthesisModelResult, SynthesisAbstentionResult)):
+                raise conflict("动态综合成功结算必须保存综合决定")
             sources = await load_sources(
                 session,
                 run,
@@ -168,14 +248,17 @@ async def validate_call_result(
                 None,
                 invocation_index=row.invocation_index,
             )
-            validate_proposal_evidence(
-                result.proposal,
-                {
-                    evidence.evidence_id
-                    for task in sources.tasks
-                    for evidence in task.evidence.snapshot.evidence
-                },
-            )
+            allowed = {
+                evidence.evidence_id
+                for task in sources.tasks
+                for evidence in task.evidence.snapshot.evidence
+            }
+            if isinstance(result, SynthesisAbstentionResult):
+                if sources.synthesis_outcome_policy != SYNTHESIS_OUTCOME_POLICY or not allowed:
+                    raise conflict("模型弃权必须属于启用策略且存在证据的轮次")
+                validate_abstention_evidence(result.abstention, allowed)
+            else:
+                validate_proposal_evidence(result.proposal, allowed)
         elif result is not None:
             raise conflict("失败或未知动态综合调用不能保存成功提案")
         return
@@ -191,7 +274,10 @@ async def validate_call_result(
         if run.workflow_version != "v3":
             raise conflict("独立审查只支持动态工作流")
         if status == "succeeded":
-            if not isinstance(result, ReviewModelResult):
+            if not isinstance(result, ReviewModelResult) or (
+                (result.follow_up_intents is not None)
+                != (run.follow_up_scope_policy == FOLLOW_UP_SCOPE_POLICY)
+            ):
                 raise conflict("独立审查成功结算必须保存结构化审查提案")
             sources = await load_sources(
                 session,
@@ -217,6 +303,9 @@ async def validate_call_result(
     loop_model = row.model_input is not None and row.model_input.get("version") in (
         "evidence-loop-input-v1",
         "runbook-loop-input-v1",
+        "evidence-history-input-v1",
+        "evidence-history-input-v2",
+        "evidence-page-input-v1",
     )
     if not loop_model and row.tool_request is None:
         if result is not None:
@@ -234,7 +323,13 @@ async def validate_call_result(
         if not isinstance(result, LoopModelResult):
             raise conflict("模型成功结算必须保存返回")
         assert row.task_attempt_id is not None
-        history = await saved_history(session, run.id, row.task_attempt_id, row.invocation_index)
+        history = await saved_history(
+            session,
+            run.id,
+            row.task_attempt_id,
+            row.invocation_index,
+            correction_policy=run.specialist_correction_policy,
+        )
         sources = await load_sources(session, run, CallOperation(row.operation), row.task_id)
         allow_runbook = False
         if run.context_policy_version == "runbook-read-v1":
@@ -247,8 +342,10 @@ async def validate_call_result(
         validate_model_result(
             result,
             task.assignment["role"],
-            history,
+            history.messages,
             allow_runbook=allow_runbook,
+            allow_paging=run.evidence_read_policy == PAGE_READ_POLICY,
+            correction=history.correction,
         )
     else:
         if not isinstance(result, LoopToolResult):
@@ -280,9 +377,15 @@ async def validate_call_result(
                 snapshot_sha256=record.content_sha256,
                 evidence=evidence,
             )
+            page = isinstance(request.arguments, PagedReadEvidenceArguments)
+            expected_view = (
+                render_evidence(expected, request.arguments.offset)
+                if isinstance(request.arguments, PagedReadEvidenceArguments)
+                else expected
+            )
             matches = (
-                result.message.name == "read_evidence"
-                and ContextEvidenceDetail.model_validate_json(result.message.content) == expected
+                result.message.name == ("read_evidence_page" if page else "read_evidence")
+                and parse_evidence_result(result.message.content) == expected_view
             )
         else:
             document = RunbookReader(

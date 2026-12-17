@@ -52,7 +52,12 @@ async def authorize_control_request(
     settings = cast(OperatorAuthSettings, request.app.state.operator_auth_settings)
     headers = request.headers.getlist("authorization")
     trusted_call = False
-    if route.name in {"read_model_input", "read_context_manifest", "read_interaction"}:
+    if route.name in {
+        "read_model_input",
+        "read_context_manifest",
+        "read_interaction",
+        "read_input_diagnostics",
+    }:
         from opsswarm.investigation.budget.queries import CallBudgetQueries
 
         queries = getattr(request.app.state, "call_budget_queries", None)

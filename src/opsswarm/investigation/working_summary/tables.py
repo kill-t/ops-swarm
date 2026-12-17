@@ -28,7 +28,7 @@ class AgentTaskWorkingSummaryRow(Base):
             name="fk_task_working_summaries_attempt",
         ),
         CheckConstraint(
-            "version = 'task-working-summary-v1'",
+            "version IN ('task-working-summary-v1', 'task-working-summary-page-v2')",
             name="ck_task_working_summaries_version",
         ),
         CheckConstraint(

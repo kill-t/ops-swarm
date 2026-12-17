@@ -1,13 +1,15 @@
-"""逐次样本与独立尝试的历史重建及确定性恢复判定。"""
+"""恢复验证只读入口与逐次采样历史重建。"""
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from opsswarm.approval.conditions.queries import raw_content_hash
 from opsswarm.execution.release_jobs.contracts import ExecutionJobView
+from opsswarm.execution.release_jobs.tables import ReleaseExecutionJobRow
+from opsswarm.investigation.candidate.locking import lock_candidate_parent
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.verification.candidate.contracts import (
@@ -18,8 +20,12 @@ from opsswarm.verification.candidate.contracts import (
     RecoverySampleRecord,
     RecoveryView,
 )
-from opsswarm.verification.candidate.policy import POLICY_VERSION, classify, validate_observation
-from opsswarm.verification.candidate.source import fixed_window
+from opsswarm.verification.candidate.policy import (
+    POLICY_VERSION,
+    build_recovery_result,
+    validate_observation,
+)
+from opsswarm.verification.candidate.source import execution_source, fixed_window
 from opsswarm.verification.candidate.tables import (
     RecoveryAttemptRow,
     RecoveryJobRow,
@@ -28,27 +34,26 @@ from opsswarm.verification.candidate.tables import (
 )
 
 
-def make_result(
-    record: RecoveryJobRecord,
-    source: ExecutionJobView,
-    samples: tuple[RecoverySampleRecord, ...],
-    *,
-    attempt_id: UUID | None,
-    now: datetime,
-    exhausted: bool = False,
-) -> RecoveryResultContent:
-    assert source.result is not None
-    outcome, reason = classify(source.result.outcome, samples, exhausted=exhausted)
-    return RecoveryResultContent(
-        execution_job_id=record.id,
-        execution_result_sha256=record.execution_result_sha256,
-        operation_id=record.operation_id,
-        outcome=outcome,
-        attempt_id=attempt_id,
-        reason_code=reason,
-        created_at=now,
-        parent_advanced=False,
-    )
+class CandidateRecoveryQueries:
+    def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
+        self._factory = factory
+
+    async def get(self, run_id: UUID, candidate_id: UUID, version: int) -> RecoveryView:
+        async with self._factory() as session, session.begin():
+            run = await lock_candidate_parent(session, run_id, candidate_id, read=True)
+            execution = await session.scalar(
+                select(ReleaseExecutionJobRow).where(
+                    ReleaseExecutionJobRow.investigation_run_id == run_id,
+                    ReleaseExecutionJobRow.candidate_job_id == candidate_id,
+                    ReleaseExecutionJobRow.verification_version == version,
+                )
+            )
+            if execution is not None:
+                source = await execution_source(session, run, execution.id)
+                row = await session.get(RecoveryJobRow, execution.id)
+                if row is not None:
+                    return await recovery_view(session, row, run, source)
+            return RecoveryView(record=None, attempts=(), samples=(), result=None)
 
 
 async def recovery_view(
@@ -171,9 +176,9 @@ async def recovery_view(
                 last is None or last.status == "lease_expired"
             )
             chosen = tuple(s for s in samples if last is not None and s.attempt_id == last.id)
-            rebuilt = make_result(
+            rebuilt = build_recovery_result(
                 record,
-                source,
+                source.result.outcome,
                 chosen,
                 attempt_id=last.id if last else None,
                 now=stored.created_at,

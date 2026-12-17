@@ -38,7 +38,15 @@ class EvidenceCatalogGroup(TaskModel):
 class EvidenceCatalog(TaskModel):
     investigation_run_id: UUID
     call_id: UUID
-    context_policy_version: ContextPolicyVersion
+    context_policy_version: (
+        ContextPolicyVersion
+        | Literal[
+            "evidence-history-preview-v1",
+            "evidence-history-dedup-v2",
+            "evidence-page-context-v1",
+            "summary-projection-v1",
+        ]
+    )
     groups: tuple[EvidenceCatalogGroup, ...] = Field(min_length=1, max_length=3)
 
 

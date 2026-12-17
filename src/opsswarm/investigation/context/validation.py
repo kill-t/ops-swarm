@@ -21,7 +21,12 @@ from opsswarm.investigation.models import (
     InvestigationConclusion,
     SpecialistReport,
 )
-from opsswarm.investigation.review.contracts import HypothesisReviewProposal
+from opsswarm.investigation.review.contracts import (
+    FOLLOW_UP_SCOPE_POLICY,
+    HypothesisReviewProposal,
+    ScopedReviewProposal,
+)
+from opsswarm.investigation.synthesis.abstention import SYNTHESIS_OUTCOME_POLICY, SynthesisDecision
 from opsswarm.investigation.synthesis.contracts import OpenHypothesisProposal
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 from opsswarm.investigation.tasks.evidence import require_matching_assignment
@@ -64,10 +69,15 @@ def validate_context(
     except ValueError:
         raise TaskFactConflict("context_input_invalid", "无法解析受支持的任务输入") from None
     schema = (
-        HypothesisReviewProposal
+        ScopedReviewProposal
+        if operation == CallOperation.REVIEW
+        and sources.follow_up_scope_policy == FOLLOW_UP_SCOPE_POLICY
+        else HypothesisReviewProposal
         if operation == CallOperation.REVIEW
         else SpecialistReport
         if role
+        else SynthesisDecision
+        if sources.synthesis_outcome_policy == SYNTHESIS_OUTCOME_POLICY
         else OpenHypothesisProposal
         if sources.workflow_version == "v3"
         else InvestigationConclusion

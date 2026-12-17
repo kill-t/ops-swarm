@@ -155,7 +155,7 @@ async def read_view(
         convergence_row = await session.get(CandidateIncidentConvergenceRow, run.id)
         if convergence_row is None:
             raise ValueError("回流缺少收敛来源")
-        convergence = await read_convergence(session, run, convergence_row, clock=clock)
+        convergence = await read_convergence(session, run, convergence_row)
         budget = await read_budget_snapshot(session, run)
         captured = historical_budget(budget, content.budget, content.created_at)
         expected = make_content(

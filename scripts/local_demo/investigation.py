@@ -5,9 +5,9 @@ from uuid import UUID, uuid5
 
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.human_routing.contracts import HumanRoutingRecord
-from opsswarm.investigation.scenarios import RELEASE_500_SCENARIO
+from opsswarm.investigation.workflow_versions import LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION
 from scripts.local_demo.client import DemoClient, DemoError, require
-from scripts.local_demo.config import CHANGE, FROZEN_HANDOFF_TITLE, ORDER, model_budget
+from scripts.local_demo.config import CHANGE, LIVE_HANDOFF_TITLE, ORDER, model_budget
 
 REASON = "本地脚本模型工程链演示"
 
@@ -93,14 +93,9 @@ class Investigation:
         time.sleep(1.1)
         return changed["record"]["occurred_at"]
 
-    def start(self, *, frozen: bool = False) -> dict:
+    def start(self, *, require_follow_up: bool = False) -> dict:
         c = self.client
-        source_mode = "frozen" if frozen else "live"
-        occurred_at = (
-            RELEASE_500_SCENARIO.request.started_at.isoformat()
-            if frozen
-            else self._inject_live_fault()
-        )
+        occurred_at = self._inject_live_fault()
         incident = c.call(
             "/api/v1/alerts",
             dict(
@@ -109,9 +104,9 @@ class Investigation:
                 fingerprint=self.case_id,
                 service_name="order-service",
                 severity="p1",
-                title=FROZEN_HANDOFF_TITLE if frozen else "本地多 Agent 工程链演示",
+                title=LIVE_HANDOFF_TITLE if require_follow_up else "本地多 Agent 工程链演示",
                 occurred_at=occurred_at,
-                payload={"scripted_model": True, "data_source_mode": source_mode},
+                payload={"scripted_model": True, "data_source_mode": "live"},
             ),
             role="alert_source",
         )["incident"]["id"]
@@ -124,7 +119,7 @@ class Investigation:
                 expected_version=1,
                 reason=REASON,
                 mode="multi_agent",
-                data_source_mode=source_mode,
+                data_source_mode="live",
                 workflow_version="v3",
                 model_budget=model_budget(),
                 call_budget=dict(
@@ -136,11 +131,16 @@ class Investigation:
             ),
         )["investigation"]["id"]
         self.base = f"/api/v1/investigations/{run}"
-        self.emit("investigation_started", run_id=run, data_source_mode=source_mode)
+        self.emit("investigation_started", run_id=run, data_source_mode="live")
         state = c.poll(
             "investigation",
             lambda: c.call(self.base),
             lambda value: value["status"] not in {"queued", "running"},
+        )
+        require(
+            state["graph_version"] == LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION,
+            "investigation",
+            "unexpected_graph_version",
         )
         snapshot = self._waiting_snapshot(state["status"])
         wait, rounds, budget = snapshot["wait"], snapshot["rounds"], snapshot["budget"]
@@ -155,7 +155,7 @@ class Investigation:
         }
         roles = set().union(*round_roles.values())
         require({"log", "metric", "change"} <= roles, "investigation", "professional_tasks_missing")
-        if frozen:
+        if require_follow_up:
             require(
                 round_roles == {1: {"log", "metric"}, 2: {"change"}} and len(rounds) == 2,
                 "investigation",
@@ -210,7 +210,7 @@ class Investigation:
             budget_unchanged=True,
         )
 
-    def continue_human(self, *, frozen: bool = False) -> str:
+    def continue_human(self) -> str:
         c = self.client
         wait_path = self.base + "/human-wait"
 
@@ -222,11 +222,7 @@ class Investigation:
             )
 
         before = c.call(wait_path)
-        statement = (
-            "脚本演示工程师已复核冻结发布样本及其中记录的订单失败。"
-            if frozen
-            else "脚本演示工程师已核对本地发布状态与订单 HTTP 失败。"
-        )
+        statement = "脚本演示工程师已核对本地发布状态与订单 HTTP 失败。"
         saved = self.post(
             wait_path + "/supplements",
             dict(

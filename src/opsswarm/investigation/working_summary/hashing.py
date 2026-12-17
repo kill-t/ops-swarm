@@ -6,14 +6,18 @@ import json
 from pydantic import BaseModel
 
 
-def canonical(value: BaseModel) -> bytes:
+def canonical_json_bytes(value: object) -> bytes:
     return json.dumps(
-        value.model_dump(mode="json"),
+        value,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
+
+
+def canonical(value: BaseModel) -> bytes:
+    return canonical_json_bytes(value.model_dump(mode="json"))
 
 
 def material_hash(value: BaseModel) -> str:

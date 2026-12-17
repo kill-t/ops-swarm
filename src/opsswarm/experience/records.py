@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from opsswarm.experience.contracts import ExperienceDraft, ExperienceSource
+from opsswarm.experience.contracts import ExperienceDraft, ExperienceSourceValue
 
 
 class AttemptView(BaseModel):
@@ -27,7 +27,7 @@ class JobView(BaseModel):
     id: UUID
     report_id: UUID
     policy_version: Literal["report-fact-draft-v1"]
-    source: ExperienceSource
+    source: ExperienceSourceValue
     source_hash: str
     requested_by_id: str
     authorization_id: UUID

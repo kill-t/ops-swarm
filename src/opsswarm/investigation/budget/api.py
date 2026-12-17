@@ -8,11 +8,14 @@ from fastapi.responses import JSONResponse
 from opsswarm.control_plane.schemas import ApiErrorResponse
 from opsswarm.identity.models import OperatorAccessError, OperatorPrincipal, require_permission
 from opsswarm.investigation.budget.contracts import CallBudgetSnapshot
+from opsswarm.investigation.budget.input_diagnostics import InputDiagnostics
 from opsswarm.investigation.budget.queries import CallBudgetQueries
+from opsswarm.investigation.budget.reported_usage import CallUsageDiagnostics
 from opsswarm.investigation.candidate.contracts import CandidateManifest
 from opsswarm.investigation.context.contracts import ContextManifest
 from opsswarm.investigation.human_prepare.contracts import PreparationManifest
 from opsswarm.investigation.loop.contracts import AnyModelInput, CallInteraction
+from opsswarm.investigation.loop.read_progress import EvidenceReadProgress
 from opsswarm.investigation.reinvestigation_candidate.contracts import ReflowCandidateManifest
 from opsswarm.investigation.reinvestigation_coordination.contracts import ReflowManifest
 from opsswarm.investigation.reinvestigation_execution.contracts import ExecutionManifest
@@ -47,6 +50,40 @@ def create_call_budget_router() -> APIRouter:
         return await queries.get_snapshot(run_id)
 
     @router.get(
+        "/api/v1/investigations/{run_id}/calls/{call_id}/usage-diagnostics",
+        response_model=CallUsageDiagnostics | None,
+        responses={404: {"model": ApiErrorResponse}, 422: {"model": ApiErrorResponse}},
+    )
+    async def read_call_usage_diagnostics(
+        run_id: UUID, call_id: UUID, request: Request
+    ) -> CallUsageDiagnostics | None | JSONResponse:
+        queries = getattr(request.app.state, "call_budget_queries", None)
+        if not isinstance(queries, CallBudgetQueries):
+            raise RuntimeError("CallBudgetQueries 尚未初始化")
+        try:
+            return await queries.get_usage_diagnostics(run_id, call_id)
+        except TaskFactConflict as error:
+            if error.code != "call_usage_not_found":
+                raise
+            return JSONResponse(
+                status_code=404,
+                content=ApiErrorResponse(error_code=error.code, message=str(error)).model_dump(
+                    mode="json"
+                ),
+            )
+
+    @router.get(
+        "/api/v1/investigations/{run_id}/evidence-read-progress",
+        response_model=EvidenceReadProgress,
+        responses={404: {"model": ApiErrorResponse}, 422: {"model": ApiErrorResponse}},
+    )
+    async def read_evidence_read_progress(run_id: UUID, request: Request) -> EvidenceReadProgress:
+        queries = getattr(request.app.state, "call_budget_queries", None)
+        if not isinstance(queries, CallBudgetQueries):
+            raise RuntimeError("CallBudgetQueries 尚未初始化")
+        return await queries.get_evidence_read_progress(run_id)
+
+    @router.get(
         "/api/v1/investigations/{run_id}/calls/{call_id}/model-input",
         response_model=AnyModelInput | None,
         responses={404: {"model": ApiErrorResponse}, 422: {"model": ApiErrorResponse}},
@@ -60,6 +97,30 @@ def create_call_budget_router() -> APIRouter:
         await _require_trusted_material_read(request, queries, run_id, call_id)
         try:
             return await queries.get_model_input(run_id, call_id)
+        except TaskFactConflict as error:
+            if error.code != "model_input_not_found":
+                raise
+            return JSONResponse(
+                status_code=404,
+                content=ApiErrorResponse(error_code=error.code, message=str(error)).model_dump(
+                    mode="json"
+                ),
+            )
+
+    @router.get(
+        "/api/v1/investigations/{run_id}/calls/{call_id}/input-diagnostics",
+        response_model=InputDiagnostics | None,
+        responses={404: {"model": ApiErrorResponse}, 422: {"model": ApiErrorResponse}},
+    )
+    async def read_input_diagnostics(
+        run_id: UUID, call_id: UUID, request: Request
+    ) -> InputDiagnostics | None | JSONResponse:
+        queries = getattr(request.app.state, "call_budget_queries", None)
+        if not isinstance(queries, CallBudgetQueries):
+            raise RuntimeError("CallBudgetQueries 尚未初始化")
+        await _require_trusted_material_read(request, queries, run_id, call_id)
+        try:
+            return await queries.get_input_diagnostics(run_id, call_id)
         except TaskFactConflict as error:
             if error.code != "model_input_not_found":
                 raise

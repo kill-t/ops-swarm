@@ -18,6 +18,7 @@ from starlette.applications import Starlette
 from opsswarm.investigation.errors import InvestigationDataSourceFailure
 from opsswarm.investigation.models import EvidenceObservation
 from opsswarm.investigation.prometheus import PrometheusOnlyInvestigationDataSource
+from opsswarm.investigation.source_failure_classification import classify_source_failure
 from opsswarm.observation_window import ObservationWindow
 from opsswarm.telemetry_metrics_mcp.contracts import (
     CONTRACT_VERSION,
@@ -177,16 +178,11 @@ def create_server(source: WindowedMetricSource | None = None) -> MCPServer[None]
                 )
             )
         except InvestigationDataSourceFailure as error:
-            retryable = error.error_code in {
-                "prometheus_query_timeout",
-                "prometheus_query_unavailable",
-                "prometheus_unexpected_status",
-            }
             return _failure(
                 request,
                 code="telemetry_source_unavailable",
                 message="指标数据源暂时不可用",
-                retryable=retryable,
+                retryable=classify_source_failure(error).retryable,
             )
         except ValueError:
             return _failure(

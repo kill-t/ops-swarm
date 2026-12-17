@@ -11,11 +11,15 @@ import anyio
 import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
+from mcp.types import REQUEST_TIMEOUT
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from opsswarm.investigation.errors import InvestigationDataSourceFailure
+from opsswarm.investigation.mcp_http_client import open_mcp_http_client
 from opsswarm.investigation.models import EvidenceKind, EvidenceObservation
+from opsswarm.investigation.retry_policy import transient_mcp_tool_failure
 from opsswarm.observation_window import ObservationWindow
 from opsswarm.telemetry_mcp.contracts import (
     MAX_EVIDENCE_ITEMS,
@@ -110,12 +114,10 @@ class TelemetryMcpLogDataSource:
             ) from error
 
         try:
-            timeout = httpx2.Timeout(self._settings.request_timeout_seconds)
             async with (
-                httpx2.AsyncClient(
-                    timeout=timeout,
+                open_mcp_http_client(
+                    timeout_seconds=self._settings.request_timeout_seconds,
                     transport=self._transport,
-                    trust_env=False,
                 ) as http_client,
                 streamable_http_client(
                     self._settings.endpoint_url,
@@ -206,6 +208,15 @@ class TelemetryMcpLogDataSource:
                 message="Telemetry MCP 返回结构无效",
             ) from error
 
+        if (
+            response.service_name != request.service_name
+            or response.window_start != request.window_start
+            or response.window_end != request.window_end
+        ):
+            raise InvestigationDataSourceFailure(
+                error_code="telemetry_mcp_invalid_result",
+                message="Telemetry MCP 返回范围与请求不匹配",
+            )
         is_error = getattr(result, "is_error", None)
         if isinstance(response, QueryServiceLogsFailure):
             if is_error is not True:
@@ -216,6 +227,7 @@ class TelemetryMcpLogDataSource:
             raise InvestigationDataSourceFailure(
                 error_code="telemetry_mcp_tool_error",
                 message="Telemetry MCP 工具执行失败",
+                retryable=transient_mcp_tool_failure(response.error.code, response.error.retryable),
             )
         if is_error is not False or not isinstance(response, QueryServiceLogsSuccess):
             raise InvestigationDataSourceFailure(
@@ -230,10 +242,7 @@ class TelemetryMcpLogDataSource:
         response: QueryServiceLogsSuccess, request: QueryServiceLogsRequest
     ) -> None:
         if (
-            response.service_name != request.service_name
-            or response.window_start != request.window_start
-            or response.window_end != request.window_end
-            or len(response.evidence) > MAX_EVIDENCE_ITEMS
+            len(response.evidence) > MAX_EVIDENCE_ITEMS
             or len({item.evidence_id for item in response.evidence}) != len(response.evidence)
             or any(
                 not request.window_start <= item.observed_at <= request.window_end
@@ -291,6 +300,8 @@ def _contains_timeout(error: BaseException) -> bool:
     """MCP/AnyIO 可能把底层超时包进异常组，审计仍应保留稳定超时码。"""
 
     if isinstance(error, (TimeoutError, httpx2.TimeoutException)):
+        return True
+    if isinstance(error, MCPError) and error.code == REQUEST_TIMEOUT:
         return True
     if isinstance(error, BaseExceptionGroup):
         return any(_contains_timeout(item) for item in error.exceptions)

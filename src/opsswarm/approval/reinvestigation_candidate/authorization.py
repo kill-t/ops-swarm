@@ -8,16 +8,10 @@ from opsswarm.approval.reinvestigation_candidate.contracts import (
     ReflowRequestCommand,
     ReflowRequestError,
 )
-from opsswarm.identity.models import OperatorAccessError, OperatorPrincipal
 from opsswarm.identity.tables import OperatorAuthorizationRow
 
 OPERATION = "create_reinvestigation_approval_request"
 ROUTE = "/api/v1/investigations/{run_id}/reinvestigation-candidate/action-plan/approval-request"
-
-
-def check_principal(principal: OperatorPrincipal, now: datetime) -> None:
-    if now >= principal.expires_at:
-        raise OperatorAccessError("operator_unauthenticated", "操作者认证已经过期")
 
 
 def validate_admission(

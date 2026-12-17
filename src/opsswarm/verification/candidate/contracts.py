@@ -16,7 +16,8 @@ from pydantic import (
 )
 
 POLICY_VERSION: Literal["candidate-recovery-v1"] = "candidate-recovery-v1"
-PROBE_SOURCE: Literal["local-order-probe-v1"] = "local-order-probe-v1"
+PROBE_SOURCE_V1: Literal["local-order-probe-v1"] = "local-order-probe-v1"
+PROBE_SOURCE_V2: Literal["local-order-probe-v2"] = "local-order-probe-v2"
 PROBE_PATH: Literal["/orders/opsswarm-verification-probe"] = "/orders/opsswarm-verification-probe"
 PROBE_ORDER_ID: Literal["opsswarm-verification-probe"] = "opsswarm-verification-probe"
 MachineCode = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[a-z][a-z0-9_]*$")]
@@ -48,7 +49,7 @@ class RecoveryModel(BaseModel):
 class ProbeObservation(RecoveryModel):
     """只保存业务身份及状态，拒绝正文默认值补齐或状态含义冲突。"""
 
-    source: Literal["local-order-probe-v1"] = PROBE_SOURCE
+    source: Literal["local-order-probe-v1", "local-order-probe-v2"] = PROBE_SOURCE_V1
     path: Literal["/orders/opsswarm-verification-probe"] = PROBE_PATH
     requested_at: UtcTime
     observed_at: UtcTime
@@ -68,10 +69,12 @@ class ProbeObservation(RecoveryModel):
     def validate_shape(self) -> Self:
         if self.observed_at < self.requested_at:
             raise ValueError("观测不能早于请求")
-        if self.value == 0.0:
-            valid = 200 <= self.http_status < 300 and self.order_id == PROBE_ORDER_ID
+        if 200 <= self.http_status < 300:
+            valid = self.order_id == PROBE_ORDER_ID and (
+                self.value == 0.0 or self.source == PROBE_SOURCE_V2
+            )
         else:
-            valid = 500 <= self.http_status <= 599 and self.order_id is None
+            valid = 500 <= self.http_status <= 599 and self.value == 1.0 and self.order_id is None
         if not valid:
             raise ValueError("探针状态、业务身份与结果不一致")
         return self

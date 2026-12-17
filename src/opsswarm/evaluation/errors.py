@@ -39,10 +39,6 @@ class EvaluationAttemptAlreadyFinished(EvaluationError):
         super().__init__(f"评测尝试已经结束：{attempt_id}")
 
 
-class EvaluationBudgetExceeded(EvaluationError):
-    """真实模型尝试触及调用、Token 或费用护栏。"""
-
-
 class EvaluationIdempotencyConflict(EvaluationError):
     """同一幂等键被用于不同评测报告。"""
 

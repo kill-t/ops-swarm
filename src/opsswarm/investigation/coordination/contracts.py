@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Final, Literal, Self
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
@@ -14,6 +14,24 @@ from opsswarm.investigation.tasks.contracts import RoundAssignment, TaskModel
 
 CoordinationPolicyVersion = Literal["dynamic-coordination-v1"]
 COORDINATION_POLICY_VERSION: CoordinationPolicyVersion = "dynamic-coordination-v1"
+CoordinationInputPolicy = Literal["coordination-role-keys-v1"]
+COORDINATION_ROLE_KEYS: Final[CoordinationInputPolicy] = "coordination-role-keys-v1"
+CoordinationPromptVersion = Literal[
+    "coordination-plan-v1",
+    "coordination-experience-plan-v1",
+    "coordination-role-key-plan-v1",
+    "coordination-experience-role-key-v1",
+]
+
+
+def coordination_prompt_version(
+    *, experience: bool, policy: str | None
+) -> CoordinationPromptVersion:
+    if policy is None:
+        return "coordination-experience-plan-v1" if experience else "coordination-plan-v1"
+    if policy != COORDINATION_ROLE_KEYS:
+        raise ValueError("不支持的协调输入策略")
+    return "coordination-experience-role-key-v1" if experience else "coordination-role-key-plan-v1"
 
 
 class CoordinationPolicy(TaskModel):

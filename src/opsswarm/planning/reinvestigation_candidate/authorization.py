@@ -4,17 +4,11 @@ import hashlib
 from datetime import datetime
 from uuid import UUID
 
-from opsswarm.identity.models import OperatorAccessError, OperatorPrincipal
 from opsswarm.identity.tables import OperatorAuthorizationRow
 from opsswarm.planning.reinvestigation_candidate.contracts import ReflowPlanCommand, ReflowPlanError
 
 OPERATION = "create_reinvestigation_candidate_plan"
 ROUTE = "/api/v1/investigations/{run_id}/reinvestigation-candidate/action-plan"
-
-
-def check_principal(principal: OperatorPrincipal, now: datetime) -> None:
-    if now >= principal.expires_at:
-        raise OperatorAccessError("operator_unauthenticated", "操作者认证已经过期")
 
 
 def validate_admission(

@@ -7,6 +7,7 @@ import {
   createReportActionItem,
   listReportActionItems,
 } from "../services/api";
+import { operatorFormActor, operatorFormMode } from "../services/operator-session";
 import type {
   CreateReportActionItemInput,
   ReportActionItem,
@@ -118,23 +119,29 @@ export const useReportActionItemStore = defineStore("report-action-items", () =>
   async function create(input: CreateReportActionItemInput): Promise<boolean> {
     const reportId = selectedReportId.value;
     if (reportId === null || mutationLoading.value) return false;
+    const actor = operatorFormActor("manage_report", input.actor_id);
+    if (actor === null) {
+      error.value = operatorFormMode("manage_report") === "readonly"
+        ? "当前操作者没有报告管理权限。"
+        : "请填写创建操作者。";
+      return false;
+    }
     const normalized: CreateReportActionItemInput = {
       idempotency_key: input.idempotency_key.trim(),
       title: input.title.trim(),
       description: input.description.trim(),
       owner_id: input.owner_id.trim(),
       due_at: input.due_at,
-      actor_id: input.actor_id.trim(),
+      ...actor,
     };
     if (
       !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,99}$/.test(normalized.idempotency_key) ||
       normalized.title.length === 0 ||
       normalized.description.length === 0 ||
       normalized.owner_id.length === 0 ||
-      normalized.actor_id.length === 0 ||
       !Number.isFinite(Date.parse(normalized.due_at))
     ) {
-      error.value = "请完整填写标题、说明、负责人、截止时间和操作者。";
+      error.value = "请完整填写标题、说明、负责人和截止时间。";
       return false;
     }
 
@@ -172,7 +179,7 @@ export const useReportActionItemStore = defineStore("report-action-items", () =>
 
   async function complete(
     itemId: string,
-    actorId: string,
+    actorId: string | undefined,
     completionNote: string,
   ): Promise<boolean> {
     const reportId = selectedReportId.value;
@@ -182,10 +189,16 @@ export const useReportActionItemStore = defineStore("report-action-items", () =>
       error.value = "该改进行动项已经完成，不能再次改写。";
       return false;
     }
-    const normalizedActorId = actorId.trim();
+    const actor = operatorFormActor("manage_report", actorId);
+    if (actor === null) {
+      error.value = operatorFormMode("manage_report") === "readonly"
+        ? "当前操作者没有报告管理权限。"
+        : "请填写完成操作者。";
+      return false;
+    }
     const normalizedNote = completionNote.trim();
-    if (normalizedActorId.length === 0 || normalizedNote.length === 0) {
-      error.value = "请填写完成操作者和完成说明。";
+    if (normalizedNote.length === 0) {
+      error.value = "请填写完成说明。";
       return false;
     }
 
@@ -198,7 +211,7 @@ export const useReportActionItemStore = defineStore("report-action-items", () =>
     try {
       const result = await completeReportActionItem(item.id, {
         expected_version: item.version,
-        actor_id: normalizedActorId,
+        ...actor,
         completion_note: normalizedNote,
       });
       if (result.action_item.report_id !== reportId || result.action_item.id !== item.id) {

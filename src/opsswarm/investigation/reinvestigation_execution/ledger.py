@@ -14,6 +14,7 @@ from opsswarm.investigation.budget.model_contracts import ReportedModelUsage
 from opsswarm.investigation.budget.policy import CallBudgetExceeded, remaining_time
 from opsswarm.investigation.budget.queries import read_budget_snapshot
 from opsswarm.investigation.budget.tables import CallReservationRow
+from opsswarm.investigation.budget.usage_persistence import save_reported_usage_details
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.persistence.lease import normalized_now
 from opsswarm.investigation.reinvestigation_coordination.contracts import ReflowError
@@ -320,6 +321,7 @@ class ExecutionLedger:
                 if status == "failed"
                 else "operation_cancelled"
             )
+            await save_reported_usage_details(session, call.id, usage)
             await session.flush()
             require_lease(work, claim.lease_token, normalized_now(self._clock))
             return status == "succeeded"

@@ -15,6 +15,7 @@ from opsswarm.investigation.human_prepare.builder import (
     build_prepared_input,
     diagnose_preparation,
     make_artifact,
+    uses_scoped_review_schema,
 )
 from opsswarm.investigation.human_prepare.contracts import (
     POLICY_VERSION,
@@ -116,9 +117,10 @@ async def validated_source(
             raise ValueError("准备任务缺少精确来源")
         await validated_audit(session, audit)
         rebuilt = await load_preparation_source(session, run, wait_version=row.wait_version)
-        if rebuilt != source:
+        # 冻结 JSON 比对保持原材料身份。重建结果携带本次事务读回的证据。
+        if rebuilt.model_dump(mode="json") != row.source:
             raise ValueError("准备来源发生漂移")
-        return source
+        return rebuilt
     except ValueError as error:
         raise PreparationError(
             "human_preparation_integrity_violation", "准备任务来源无法通过核验"
@@ -156,12 +158,18 @@ async def read_job_with_source(
     if len(attempts) != row.attempt_count or any(a.number != i + 1 for i, a in enumerate(attempts)):
         raise PreparationError("human_preparation_integrity_violation", "准备尝试序列不连续")
     artifact = None
+    legacy_scoped_artifact = False
     if stored is not None:
         try:
             artifact = PreparationArtifact.model_validate(stored.content)
             rebuilt = make_artifact(
                 source, build_prepared_input(source), artifact.budget, now=stored.created_at
             )
+            if artifact != rebuilt and uses_scoped_review_schema(source):
+                original_schema_input = build_prepared_input(source, reproduce_original_schema=True)
+                legacy_scoped_artifact = artifact == make_artifact(
+                    source, original_schema_input, artifact.budget, now=stored.created_at
+                )
             captured = artifact.budget.calls
             end = captured[-1].sequence if captured else 0
             if (
@@ -177,7 +185,7 @@ async def read_job_with_source(
                 stored.version != artifact.version
                 or stored.content_sha256 != content_hash(artifact)
                 or stored.content != artifact.model_dump(mode="json")
-                or rebuilt != artifact
+                or (rebuilt != artifact and not legacy_scoped_artifact)
                 or row.status != "succeeded"
                 or row.completed_at != stored.created_at
                 or not attempts
@@ -202,6 +210,8 @@ async def read_job_with_source(
         )
     elif row.status == "failed":
         availability, reason = "failed", row.last_error_code
+    elif legacy_scoped_artifact:
+        availability, reason = "blocked", "human_preparation_legacy_scoped_schema"
     elif artifact is not None:
         diagnostic = diagnose_preparation(
             source,

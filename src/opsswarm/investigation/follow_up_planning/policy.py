@@ -4,17 +4,11 @@ from opsswarm.investigation.coordination.contracts import (
     CoordinationProposal,
     ProposedTask,
 )
-from opsswarm.investigation.models import EvidenceKind
+from opsswarm.investigation.coordination.policy import ROLE_MAX_LOOKBACK_SECONDS
 from opsswarm.investigation.review_routing.contracts import ReviewRoutingRecord
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 
 FOLLOW_UP_ROUND_GOAL = "补查独立审查指出的证据缺口"
-
-_LOOKBACK_SECONDS = {
-    EvidenceKind.LOG: 15 * 60,
-    EvidenceKind.METRIC: 15 * 60,
-    EvidenceKind.CHANGE: 6 * 60 * 60,
-}
 
 
 def compile_follow_up_proposal(route: ReviewRoutingRecord) -> CoordinationProposal:
@@ -31,6 +25,12 @@ def compile_follow_up_proposal(route: ReviewRoutingRecord) -> CoordinationPropos
     ):
         raise TaskFactConflict("follow_up_capacity_invalid", "补查路由不再满足固定资源上限")
     suggestions = tuple(sorted(decision.follow_up_suggestions, key=lambda item: item.role.value))
+    scope = decision.follow_up_scope
+    windows = (
+        {item.suggestion.role: item.authorized_lookback_seconds for item in scope.items}
+        if scope is not None
+        else ROLE_MAX_LOOKBACK_SECONDS
+    )
     return CoordinationProposal(
         round_number=decision.round_number + 1,
         goal=FOLLOW_UP_ROUND_GOAL,
@@ -39,7 +39,7 @@ def compile_follow_up_proposal(route: ReviewRoutingRecord) -> CoordinationPropos
                 task_key=item.role.value,
                 role=item.role,
                 goal=item.question,
-                lookback_seconds=_LOOKBACK_SECONDS[item.role],
+                lookback_seconds=windows[item.role],
             )
             for item in suggestions
         ),

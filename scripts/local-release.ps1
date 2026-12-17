@@ -23,16 +23,12 @@ if ($ScriptedDemo) {
 }
 $services = @(
     "web", "change-service", "alloy", "investigation-worker-live",
-    "human-preparation-worker", "human-review-worker", "experience-worker",
+    "human-preparation-worker", "human-review-worker", "experience-worker", "question-worker",
     "candidate-evaluation-worker", "release-execution-worker", "recovery-sampling-worker",
     "run-settlement-worker", "incident-convergence-worker", "reflow-coordination-worker",
     "reflow-dispatch-worker", "reflow-execution-worker", "reflow-synthesis-worker",
     "reflow-review-worker", "reflow-routing-worker"
 )
-if ($ScriptedDemo) {
-    $services += "investigation-worker-frozen"
-}
-
 $oldRuntimeImage = $env:OPSSWARM_RUNTIME_IMAGE
 $oldWebImage = $env:OPSSWARM_WEB_IMAGE
 try {

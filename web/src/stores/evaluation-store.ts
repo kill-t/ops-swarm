@@ -83,7 +83,17 @@ export const useEvaluationStore = defineStore("evaluations", () => {
     detailError.value = null;
   }
 
+  function clear(): void {
+    clearSelection();
+    listGeneration++;
+    runs.value = [];
+    listLoading.value = false;
+    listError.value = null;
+    nextBeforeSequence.value = null;
+  }
+
   return {
+    clear,
     runs,
     selectedRun,
     selectedRunId,

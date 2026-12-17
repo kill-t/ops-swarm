@@ -1,6 +1,5 @@
 """只编译后续意图；不分派任务、不把人工陈述升级为证据或授权。"""
 
-import json
 from datetime import datetime, timedelta
 
 from opsswarm.investigation.budget.contracts import CallBudgetSnapshot
@@ -26,7 +25,7 @@ def compile_human_routing(
     now: datetime,
 ) -> HumanRoutingDecision:
     original = source.route.decision
-    material = json.loads(next(m.content for m in source.prior_input.messages if m.role == "user"))
+    material = source.original_investigation()
     hypothesis = OpenHypothesisRecord.model_validate(material["open_hypothesis"])
     validate_review_evidence(
         result.proposal,

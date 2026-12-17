@@ -1,6 +1,5 @@
 """恢复验证绑定完整执行历史，不把旧批准转换为当前写权限。"""
 
-from collections.abc import Callable
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -22,8 +21,6 @@ async def execution_source(
     session: AsyncSession,
     run: InvestigationRunRow,
     execution_id: UUID,
-    *,
-    clock: Callable[[], datetime],
 ) -> ExecutionJobView:
     row = await session.get(ReleaseExecutionJobRow, execution_id)
     if row is None or row.investigation_run_id != run.id:

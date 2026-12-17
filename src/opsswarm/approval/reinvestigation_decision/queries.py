@@ -6,7 +6,7 @@ from datetime import datetime
 from uuid import UUID, uuid5
 
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from opsswarm.approval.reinvestigation_candidate.contracts import (
     ReflowRequestError,
@@ -16,6 +16,7 @@ from opsswarm.approval.reinvestigation_candidate.queries import read_request
 from opsswarm.approval.reinvestigation_decision.authorization import validate_admission
 from opsswarm.approval.reinvestigation_decision.contracts import (
     POLICY_VERSION,
+    ReflowDecisionAuditPage,
     ReflowDecisionAuditRecord,
     ReflowDecisionCommand,
     ReflowDecisionError,
@@ -32,7 +33,9 @@ from opsswarm.approval.reinvestigation_decision.tables import (
     ReflowApprovalDecisionRow,
 )
 from opsswarm.identity.tables import OperatorAuthorizationRow
+from opsswarm.investigation.candidate.store import utc_now
 from opsswarm.investigation.context.hashing import content_hash
+from opsswarm.investigation.human_wait.state import lock_wait_run
 from opsswarm.investigation.persistence.lease import normalized_now
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.investigation.reinvestigation_candidate.contracts import (
@@ -214,3 +217,43 @@ async def read_decision(
         raise ReflowDecisionError(
             "reflow_decision_integrity_violation", "审批决定历史材料无法通过核验"
         ) from error
+
+
+class ReflowApprovalDecisionQueries:
+    """读取已保存的历史记录及可信命令审计。"""
+
+    def __init__(
+        self, factory: async_sessionmaker[AsyncSession], *, clock: Callable[[], datetime] = utc_now
+    ) -> None:
+        self._factory, self._clock = factory, clock
+
+    async def get(self, run_id: UUID, job_id: UUID) -> ReflowDecisionView:
+        async with self._factory() as session, session.begin():
+            run = await lock_wait_run(session, run_id, read=True)
+            return await read_decision(session, run, job_id, clock=self._clock)
+
+    async def list_commands(
+        self, run_id: UUID, job_id: UUID, *, after_cursor: int = 0, limit: int = 50
+    ) -> ReflowDecisionAuditPage:
+        if after_cursor < 0 or not 1 <= limit <= 100:
+            raise ValueError("审批决定审计分页参数不合法")
+        async with self._factory() as session, session.begin():
+            run = await lock_wait_run(session, run_id, read=True)
+            rows = list(
+                await session.scalars(
+                    select(ReflowApprovalDecisionCommandRow)
+                    .where(
+                        ReflowApprovalDecisionCommandRow.investigation_run_id == run_id,
+                        ReflowApprovalDecisionCommandRow.candidate_job_id == job_id,
+                        ReflowApprovalDecisionCommandRow.cursor > after_cursor,
+                    )
+                    .order_by(ReflowApprovalDecisionCommandRow.cursor)
+                    .limit(limit + 1)
+                )
+            )
+            records = tuple([await validated_audit(session, row) for row in rows[:limit]])
+            if any(record.decision_id is not None for record in records):
+                await read_decision(session, run, job_id, clock=self._clock)
+            return ReflowDecisionAuditPage(
+                items=records, next_cursor=records[-1].cursor if len(rows) > limit else None
+            )

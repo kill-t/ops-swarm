@@ -28,7 +28,7 @@ export interface CreateReportActionItemInput {
   description: string;
   owner_id: string;
   due_at: string;
-  actor_id: string;
+  actor_id?: string;
 }
 
 export interface CreateReportActionItemResponse {
@@ -38,7 +38,7 @@ export interface CreateReportActionItemResponse {
 
 export interface CompleteReportActionItemInput {
   expected_version: number;
-  actor_id: string;
+  actor_id?: string;
   completion_note: string;
 }
 

@@ -81,7 +81,7 @@ function dataSourceLabel(value: "frozen" | "live"): string {
             {{ snapshot.evidence_board.primary_hypothesis.status }}
           </span>
         </div>
-        <h4>Evidence Board</h4>
+        <h4>证据板</h4>
         <template v-if="snapshot.evidence_board">
           <strong>
             {{ snapshot.evidence_board.evidence_count }} 条证据 ·

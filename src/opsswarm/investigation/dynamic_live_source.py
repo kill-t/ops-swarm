@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from opsswarm.investigation.changes import ChangeApiOnlyInvestigationDataSource
+from opsswarm.investigation.coordination.policy import ROLE_MAX_LOOKBACK_SECONDS
 from opsswarm.investigation.live_window import WindowedLogDataSource, WindowedMetricDataSource
 from opsswarm.investigation.models import EvidenceKind, EvidenceObservation
 from opsswarm.investigation.query_execution import ReadOnlyQueryExecutor
@@ -20,9 +21,7 @@ def require_dynamic_live_assignment(
     assignment: TaskAssignment, *, service_name: str, cutoff: datetime, snapshot_id: str
 ) -> None:
     """模型只能收窄窗口，不能改变运行服务、截止、快照或专业上限。"""
-    maximum = (
-        timedelta(hours=6) if assignment.role is EvidenceKind.CHANGE else timedelta(minutes=15)
-    )
+    maximum = timedelta(seconds=ROLE_MAX_LOOKBACK_SECONDS[assignment.role])
     duration = assignment.window_end - assignment.window_start
     if (
         assignment.service_name != service_name

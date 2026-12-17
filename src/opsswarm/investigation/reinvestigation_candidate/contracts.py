@@ -23,9 +23,6 @@ from opsswarm.investigation.reinvestigation_review.contracts import (
     ReflowReviewAttempt as ReflowCandidateAttempt,
 )
 from opsswarm.investigation.reinvestigation_review.contracts import (
-    ReflowReviewClaim as ReflowCandidateClaim,
-)
-from opsswarm.investigation.reinvestigation_review.contracts import (
     ReflowReviewResult,
     ReflowReviewSource,
 )
@@ -36,7 +33,6 @@ __all__ = [
     "ReflowCandidateModelResult",
     "ReflowCandidateError",
     "ReflowCandidateAttempt",
-    "ReflowCandidateClaim",
 ]
 
 POLICY_VERSION: Literal["reinvestigation-candidate-v1"] = "reinvestigation-candidate-v1"

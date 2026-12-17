@@ -17,7 +17,9 @@ from opsswarm.investigation.attempts import (
 from opsswarm.investigation.budget.contracts import CallBudgetPolicy
 from opsswarm.investigation.budget.model_contracts import ModelBudgetPolicy
 from opsswarm.investigation.context.contracts import ContextPolicyVersion
+from opsswarm.investigation.context.review_policy import ReviewEvidencePolicy
 from opsswarm.investigation.coordination.contracts import CoordinationPolicy
+from opsswarm.investigation.loop.repetition import RepeatReadHintPolicy
 from opsswarm.investigation.models import (
     EvidenceKind,
     EvidenceRelation,
@@ -58,7 +60,13 @@ class StoredInvestigationRun(StrictModel):
     call_budget: CallBudgetPolicy | None = None
     model_budget: ModelBudgetPolicy | None = None
     context_policy_version: ContextPolicyVersion | None = None
-    working_summary_policy_version: Literal["task-working-summary-v1"] | None = None
+    working_summary_policy_version: (
+        Literal["task-working-summary-v1", "task-working-summary-page-v2"] | None
+    ) = None
+    evidence_read_policy: Literal["evidence-page-v1"] | None = None
+    summary_input_policy: Literal["summary-projection-v1"] | None = None
+    review_evidence_policy: ReviewEvidencePolicy | None = None
+    repeat_read_hint_policy: RepeatReadHintPolicy | None = None
     evidence_policy_version: EvidencePolicyVersion | None = None
     observation_cutoff_at: datetime | None = None
     graph_thread_id: str | None

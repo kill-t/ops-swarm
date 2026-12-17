@@ -5,6 +5,10 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from opsswarm.investigation.budget.contracts import CallOperation
+from opsswarm.investigation.budget.input_diagnostics import (
+    ModelInputBudgetExceeded,
+    RootInputBudgetExceeded,
+)
 from opsswarm.investigation.budget.model_contracts import ModelBudgetPolicy, ModelInput
 from opsswarm.investigation.context.contracts import ContextPacket
 from opsswarm.investigation.context.dispatch import build_context
@@ -33,4 +37,16 @@ class TaskContextService:
             sources = await load_sources(
                 session, run, operation, task_id, invocation_index=invocation_index
             )
-        return build_context(supplied, sources, operation, policy)
+        try:
+            return build_context(supplied, sources, operation, policy)
+        except ModelInputBudgetExceeded as error:
+            if (
+                error.code == "model_input_budget_exceeded"
+                and sources.workflow_version == "v3"
+                and operation in (CallOperation.SYNTHESIZE, CallOperation.REVIEW)
+                and sources.round_number is not None
+            ):
+                raise RootInputBudgetExceeded(
+                    error.diagnostics, operation=operation, round_number=sources.round_number
+                ) from error
+            raise

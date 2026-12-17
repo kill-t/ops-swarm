@@ -20,6 +20,7 @@ from opsswarm.investigation.models import EvidenceObservation
 from opsswarm.investigation.review.contracts import HypothesisReviewProposal
 from opsswarm.investigation.review_routing.contracts import ReviewRoutingRecord
 from opsswarm.investigation.synthesis.contracts import OpenHypothesisRecord
+from opsswarm.investigation.working_summary.contracts import WorkingSummaryRecord
 
 POLICY_VERSION: Literal["candidate-evaluation-v1"] = "candidate-evaluation-v1"
 PROMPT_VERSION: Literal["candidate-assessment-v1"] = "candidate-assessment-v1"
@@ -57,6 +58,9 @@ class CandidateSource(HumanWaitModel):
     hypothesis: OpenHypothesisRecord
     review: HypothesisReviewProposal
     prior_input: ModelInput
+    review_working_summaries: tuple[WorkingSummaryRecord, ...] | None = Field(
+        default=None, min_length=1, max_length=3, exclude_if=lambda value: value is None
+    )
     evidence: tuple[EvidenceObservation, ...] = Field(max_length=100)
     call_budget: CallBudgetPolicy
     model_budget: ModelBudgetPolicy

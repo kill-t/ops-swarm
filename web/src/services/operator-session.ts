@@ -17,6 +17,23 @@ export function operatorAuthorization(): string | undefined {
   return authorization;
 }
 
+type FormPermission = "manage_incident" | "manage_report";
+
+export function operatorFormMode(permission: FormPermission): "legacy" | "trusted" | "readonly" {
+  if (identity.value === null) return "legacy";
+  return identity.value.permissions.includes(permission) ? "trusted" : "readonly";
+}
+
+export function operatorFormActor(
+  permission: FormPermission,
+  legacyActorId?: string,
+): { actor_id?: string } | null {
+  const mode = operatorFormMode(permission);
+  if (mode === "trusted") return {};
+  const actorId = legacyActorId?.trim();
+  return mode === "legacy" && actorId ? { actor_id: actorId } : null;
+}
+
 export function setOperatorSession(token: string, principal: OperatorIdentity): void {
   clearTimeout(expiryTimer);
   authorization = `Bearer ${token}`;

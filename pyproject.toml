@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.16,<2",
     "fastapi>=0.116,<1",
+    "httpcore2>=2.12,<3",
     "httpx2>=2.10,<3",
     "langchain>=1.1,<2",
     "langchain-openai>=1.1,<2",
@@ -30,40 +31,9 @@ dependencies = [
     "mcp>=2.2,<3",
 ]
 
-[dependency-groups]
-dev = [
-    "mypy>=1.15,<2",
-    "pytest>=8.3,<10",
-    "pytest-asyncio>=1.4,<2",
-    "ruff>=0.9,<1",
-    "testcontainers[postgres]>=4.10,<5",
-]
-
 [build-system]
 requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/opsswarm"]
-
-[tool.pytest.ini_options]
-addopts = "-q"
-testpaths = ["tests"]
-asyncio_mode = "strict"
-asyncio_default_fixture_loop_scope = "function"
-asyncio_default_test_loop_scope = "function"
-markers = [
-    "integration: 需要真实外部依赖的集成测试",
-]
-
-[tool.ruff]
-target-version = "py312"
-line-length = 100
-
-[tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
-
-[tool.mypy]
-python_version = "3.12"
-strict = true
-files = ["src"]

@@ -2,25 +2,29 @@
 
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from pydantic import TypeAdapter
+
 from opsswarm.experience.contracts import (
     GENERATION_POLICY_VERSION,
     ExperienceDraft,
     ExperienceError,
-    ExperienceSource,
+    ExperienceSourceValue,
     canonical_hash,
 )
 from opsswarm.experience.projection import project_source
 from opsswarm.experience.records import CandidateView
 from opsswarm.experience.tables import ExperienceCandidateRow, ExperienceJobRow
 
+_SOURCE = TypeAdapter[ExperienceSourceValue](ExperienceSourceValue)
+
 
 def candidate_id_for_job(job_id: UUID) -> UUID:
     return uuid5(NAMESPACE_URL, f"opsswarm:experience:{job_id}:1")
 
 
-def validated_source(row: ExperienceJobRow) -> ExperienceSource:
+def validated_source(row: ExperienceJobRow) -> ExperienceSourceValue:
     try:
-        source = ExperienceSource.model_validate(row.source)
+        source = _SOURCE.validate_python(row.source)
         if (
             canonical_hash(source) != row.source_hash
             or source.report_id != row.report_id

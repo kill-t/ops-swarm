@@ -10,14 +10,14 @@ from uuid import uuid4
 from opsswarm.database import Database, DatabaseSettings
 from opsswarm.database.asyncio_compat import create_selector_event_loop
 from opsswarm.verification.candidate.probe import Probe
-from opsswarm.verification.candidate.store import CandidateRecoveryStore
+from opsswarm.verification.candidate.sampling_store import CandidateRecoverySamplingStore
 from opsswarm.verification.candidate.worker import CandidateRecoveryWorker
 
 
 async def run(*, once: bool) -> bool | None:
     database = Database(DatabaseSettings().database_url)
     worker = CandidateRecoveryWorker(
-        CandidateRecoveryStore(database.session_factory),
+        CandidateRecoverySamplingStore(database.session_factory),
         probe=Probe(),
         worker_id=f"recovery-{uuid4().hex}",
     )

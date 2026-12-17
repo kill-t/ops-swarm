@@ -19,6 +19,7 @@ from opsswarm.investigation.reinvestigation_synthesis.output import (
 )
 from opsswarm.investigation.review.contracts import ReviewModelResult
 from opsswarm.investigation.runbooks.contracts import ReadRunbookArguments
+from opsswarm.investigation.synthesis.abstention import SynthesisAbstentionResult
 from opsswarm.investigation.synthesis.contracts import SynthesisModelResult
 from opsswarm.investigation.tasks.contracts import TaskModel
 
@@ -32,6 +33,10 @@ class ReadEvidenceArguments(TaskModel):
     model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=False)
     evidence_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9][a-z0-9-]*$")
     snapshot_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class PagedReadEvidenceArguments(ReadEvidenceArguments):
+    offset: int = Field(default=0, ge=0, le=16384, strict=True)
 
 
 class ToolCall(TaskModel):
@@ -60,7 +65,13 @@ LoopMessage = TextModelMessage | AssistantMessage | ToolMessage
 
 
 class LoopModelInput(TaskModel):
-    version: Literal["evidence-loop-input-v1", "runbook-loop-input-v1"] = "evidence-loop-input-v1"
+    version: Literal[
+        "evidence-loop-input-v1",
+        "runbook-loop-input-v1",
+        "evidence-history-input-v1",
+        "evidence-history-input-v2",
+        "evidence-page-input-v1",
+    ] = "evidence-loop-input-v1"
     messages: tuple[LoopMessage, ...] = Field(min_length=2, max_length=14)
     output_schema: dict[str, JsonValue]
     tool_schema: dict[str, JsonValue]
@@ -74,7 +85,7 @@ MODEL_INPUT_ADAPTER: TypeAdapter[AnyModelInput] = TypeAdapter(AnyModelInput)
 class EvidenceToolRequest(TaskModel):
     source_call_id: UUID
     tool_call_id: str = Field(min_length=1, max_length=100)
-    arguments: ReadEvidenceArguments
+    arguments: ReadEvidenceArguments | PagedReadEvidenceArguments
 
 
 class RunbookToolRequest(TaskModel):
@@ -106,6 +117,7 @@ CallResult = (
     | LoopToolResult
     | CoordinationModelResult
     | SynthesisModelResult
+    | SynthesisAbstentionResult
     | ReviewModelResult
     | CandidateModelResult
     | ReflowModelResult

@@ -5,40 +5,40 @@ import logging
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
-from typing import Protocol, Self
+from random import random
+from typing import Protocol
 from uuid import UUID
 
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind, Status, StatusCode, Tracer
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from opsswarm.investigation.attempts import ModelUsageTelemetry
-from opsswarm.investigation.budget.contracts import CallBudgetPolicy
+from opsswarm.investigation.budget.contracts import CallBudgetPolicy, CallOperation
+from opsswarm.investigation.budget.input_diagnostics import RootInputBudgetExceeded
 from opsswarm.investigation.budget.model_contracts import ModelBudgetPolicy
-from opsswarm.investigation.budget.policy import CallBudgetExceeded
-from opsswarm.investigation.challenge import validate_hypothesis_challenge
 from opsswarm.investigation.context.contracts import ContextPolicyVersion
 from opsswarm.investigation.coordination.contracts import CoordinationPolicy
+from opsswarm.investigation.errors import ReviewOutputRejected
+from opsswarm.investigation.failure_classification import classify_failure
+from opsswarm.investigation.handoff.contracts import SynthesisInputRejection
 from opsswarm.investigation.handoff.persistence import TerminalHandoffStore
-from opsswarm.investigation.live_window import UnsupportedLiveTaskSource
 from opsswarm.investigation.models import (
-    EvidenceObservation,
-    HypothesisChallenge,
-    InvestigationArtifacts,
     InvestigationDataSourceMode,
-    InvestigationMetrics,
     InvestigationMode,
     InvestigationRequest,
-    InvestigationRunResult,
-    SpecialistReport,
     StrictModel,
     WorkItemError,
     WorkItemKind,
 )
 from opsswarm.investigation.persistence import InvestigationStore
+from opsswarm.investigation.retry_policy import FailureCategory, FailureDecision, choose_retry_delay
+from opsswarm.investigation.review.policy import ReviewEvidenceConflict
+from opsswarm.investigation.synthesis.abstention import InsufficientEvidence
+from opsswarm.investigation.synthesis.policy import SynthesisEvidenceConflict
 from opsswarm.investigation.tasks.evidence import EvidencePolicyVersion
 from opsswarm.investigation.workflow_versions import (
-    CURRENT_DYNAMIC_GRAPH_VERSIONS,
+    LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION,
     InvestigationGraphVersion,
     WorkflowVersion,
 )
@@ -48,35 +48,16 @@ from opsswarm.worker.usage import ModelUsageTracker
 logger = logging.getLogger(__name__)
 
 
-class ProcessorOutcome(StrictModel):
-    """处理器交给持久化层的结构化成功结果。"""
-
-    result: InvestigationRunResult
-    evidence_items: tuple[EvidenceObservation, ...]
-    specialist_reports: tuple[SpecialistReport, ...] = ()
-    hypothesis_challenge: HypothesisChallenge
-    metrics: InvestigationMetrics | None
-    model_name: str
-
-    @model_validator(mode="after")
-    def validate_challenge(self) -> Self:
-        """让伪造质疑结果在处理器边界失败并进入 Worker 重试。"""
-
-        artifacts = InvestigationArtifacts(
-            result=self.result,
-            evidence_items=self.evidence_items,
-            specialist_reports=self.specialist_reports,
-        )
-        validate_hypothesis_challenge(artifacts, self.hypothesis_challenge)
-        return self
-
-
 class TerminalProcessorOutcome(StrictModel):
     """动态图只交出业务路由引用，不能伪装成固定根因成功。"""
 
-    source_review_route_id: UUID
+    source_review_route_id: UUID | None
     source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     model_name: str = Field(min_length=1, max_length=200)
+    unreviewed_round_id: UUID | None = None
+    unreviewed_hypothesis_id: UUID | None = None
+    synthesis_input_rejection: SynthesisInputRejection | None = None
+    insufficient_evidence: InsufficientEvidence | None = None
 
 
 class ProcessorContext(StrictModel):
@@ -84,10 +65,10 @@ class ProcessorContext(StrictModel):
 
     request: InvestigationRequest
     mode: InvestigationMode
-    data_source_mode: InvestigationDataSourceMode = InvestigationDataSourceMode.FROZEN
+    data_source_mode: InvestigationDataSourceMode
     work_item_kind: WorkItemKind
     graph_thread_id: str | None
-    workflow_version: WorkflowVersion = WorkflowVersion.V1
+    workflow_version: WorkflowVersion
     graph_version: InvestigationGraphVersion | None = None
     coordination_policy: CoordinationPolicy | None = None
     investigation_run_id: UUID | None = None
@@ -102,9 +83,7 @@ class ProcessorContext(StrictModel):
 class InvestigationProcessor(Protocol):
     """隔离 LangChain、假模型和未来 LangGraph 处理器。"""
 
-    async def process(
-        self, context: ProcessorContext
-    ) -> ProcessorOutcome | TerminalProcessorOutcome:
+    async def process(self, context: ProcessorContext) -> TerminalProcessorOutcome:
         """调查一个事故并返回可持久化结果。"""
 
 
@@ -118,20 +97,21 @@ class InvestigationWorker:
         processor: InvestigationProcessor,
         worker_id: str,
         clock: Callable[[], datetime],
-        lease_duration: timedelta = timedelta(minutes=2),
-        processing_timeout: timedelta = timedelta(seconds=100),
+        handoff_store: TerminalHandoffStore,
+        lease_duration: timedelta = timedelta(minutes=6),
+        processing_timeout: timedelta = timedelta(minutes=5),
         base_retry_delay: timedelta = timedelta(seconds=5),
         max_retry_delay: timedelta = timedelta(minutes=5),
-        data_source_mode: InvestigationDataSourceMode = InvestigationDataSourceMode.FROZEN,
         model_name: str | None = None,
         usage_tracker: ModelUsageTracker | None = None,
-        handoff_store: TerminalHandoffStore | None = None,
         tracer: Tracer | None = None,
     ) -> None:
         if base_retry_delay < timedelta(0):
             raise ValueError("base_retry_delay 不能小于 0")
         if max_retry_delay < base_retry_delay:
             raise ValueError("max_retry_delay 不能小于 base_retry_delay")
+        if max_retry_delay > timedelta(hours=1):
+            raise ValueError("max_retry_delay 不能超过 1 小时")
         if processing_timeout <= timedelta(0):
             raise ValueError("processing_timeout 必须大于 0")
         if processing_timeout >= lease_duration:
@@ -144,7 +124,6 @@ class InvestigationWorker:
         self._processing_timeout = processing_timeout
         self._base_retry_delay = base_retry_delay
         self._max_retry_delay = max_retry_delay
-        self._data_source_mode = data_source_mode
         self._model_name = model_name
         self._usage_tracker = usage_tracker
         self._handoff_store = handoff_store
@@ -157,11 +136,9 @@ class InvestigationWorker:
             worker_id=self._worker_id,
             occurred_at=self._clock(),
             lease_duration=self._lease_duration,
-            data_source_mode=self._data_source_mode,
-            supported_workflow_versions=(WorkflowVersion.V1, WorkflowVersion.V2, WorkflowVersion.V3)
-            if self._handoff_store is not None
-            else (WorkflowVersion.V1, WorkflowVersion.V2),
-            supported_dynamic_graph_versions=tuple(CURRENT_DYNAMIC_GRAPH_VERSIONS),
+            data_source_mode=InvestigationDataSourceMode.LIVE,
+            supported_workflow_versions=(WorkflowVersion.V3,),
+            supported_dynamic_graph_versions=(LIVE_DYNAMIC_INVESTIGATION_GRAPH_VERSION,),
             model_name=self._model_name,
             model_pricing=(
                 self._usage_tracker.pricing if self._usage_tracker is not None else None
@@ -224,17 +201,31 @@ class InvestigationWorker:
                     timeout=self._processing_timeout.total_seconds(),
                 )
             except Exception as error:
+                decision = classify_failure(error)
+                if decision.propagate:
+                    self._finish_usage()
+                    raise
                 usage = self._finish_usage()
                 mark_span_error(span, error)
+                occurred_at = self._clock()
                 await self._store.fail(
                     claimed.work_item.id,
                     lease_token=lease_token,
-                    occurred_at=self._clock(),
-                    error=_safe_error(error),
-                    retry_delay=self._retry_delay(claimed.work_item.attempt_count),
-                    retryable=not isinstance(
-                        error, (CallBudgetExceeded, UnsupportedLiveTaskSource)
+                    occurred_at=occurred_at,
+                    error=_safe_error(error, decision),
+                    retry_delay=(
+                        choose_retry_delay(
+                            self._base_retry_delay,
+                            self._max_retry_delay,
+                            attempt_count=claimed.work_item.attempt_count,
+                            jitter=random(),
+                            observed_at=occurred_at,
+                            hints=decision.retry_after,
+                        )
+                        if decision.retryable
+                        else None
                     ),
+                    retryable=decision.retryable,
                     usage=usage,
                 )
                 logger.warning(
@@ -246,42 +237,21 @@ class InvestigationWorker:
                 return True
 
             usage = self._finish_usage()
-            if isinstance(outcome, TerminalProcessorOutcome):
-                if (
-                    self._handoff_store is None
-                    or claimed.run.workflow_version is not WorkflowVersion.V3
-                ):
-                    raise ValueError("终端交接结果只能由支持 v3 的 Worker 结算")
-                await self._handoff_store.handoff(
-                    claimed.work_item.id,
-                    lease_token=lease_token,
-                    source_review_route_id=outcome.source_review_route_id,
-                    source_sha256=outcome.source_sha256,
-                    model_name=outcome.model_name,
-                    usage=usage,
-                    clock=self._clock,
-                )
-                span.set_status(Status(StatusCode.OK))
-                logger.info("调查终端已交接 work_item_id=%s", claimed.work_item.id)
-                return True
-            await self._store.complete(
+            await self._handoff_store.handoff(
                 claimed.work_item.id,
                 lease_token=lease_token,
-                occurred_at=self._clock(),
-                result=outcome.result,
-                evidence_items=outcome.evidence_items,
-                specialist_reports=outcome.specialist_reports,
-                hypothesis_challenge=outcome.hypothesis_challenge,
-                metrics=outcome.metrics,
+                source_review_route_id=outcome.source_review_route_id,
+                source_sha256=outcome.source_sha256,
                 model_name=outcome.model_name,
                 usage=usage,
+                clock=self._clock,
+                unreviewed_round_id=outcome.unreviewed_round_id,
+                unreviewed_hypothesis_id=outcome.unreviewed_hypothesis_id,
+                synthesis_input_rejection=outcome.synthesis_input_rejection,
+                insufficient_evidence=outcome.insufficient_evidence,
             )
             span.set_status(Status(StatusCode.OK))
-            logger.info(
-                "完成调查任务 work_item_id=%s run_id=%s",
-                claimed.work_item.id,
-                claimed.run.id,
-            )
+            logger.info("调查终端已交接 work_item_id=%s", claimed.work_item.id)
         return True
 
     async def run_forever(
@@ -307,29 +277,38 @@ class InvestigationWorker:
                     timeout=poll_interval.total_seconds(),
                 )
 
-    def _retry_delay(self, attempt_count: int) -> timedelta:
-        multiplier = 2 ** max(attempt_count - 1, 0)
-        calculated = timedelta(seconds=self._base_retry_delay.total_seconds() * multiplier)
-        return calculated if calculated <= self._max_retry_delay else self._max_retry_delay
-
     def _finish_usage(self) -> ModelUsageTelemetry:
         if self._usage_tracker is None:
             return ModelUsageTelemetry()
         return self._usage_tracker.finish_attempt()
 
 
-def _safe_error(error: Exception) -> WorkItemError:
-    """只保存确定性分类，避免异常消息携带密钥或模型输入。"""
+def _safe_error(error: Exception, decision: FailureDecision | None = None) -> WorkItemError:
+    """从分类和有界计数生成说明，避免异常消息携带密钥或模型输入。"""
 
-    if isinstance(error, UnsupportedLiveTaskSource):
-        return WorkItemError(
-            error_code="unsupported_live_task_source",
-            message="现场 v2 来源、窗口或策略不匹配；需要 Loki、Prometheus 与本地历史变更组合",
+    decision = decision or classify_failure(error)
+    messages = {
+        FailureCategory.TRANSIENT: "调查出现可恢复故障，重试受原预算和次数限制",
+        FailureCategory.BUDGET: "调查预算或固定模型配置阻止继续执行，停止自动重试",
+        FailureCategory.INVALID: "调查输入、权限、来源或契约错误，停止自动重试",
+        FailureCategory.UNKNOWN: "调查出现未分类错误，停止自动重试",
+        FailureCategory.OWNERSHIP: "调查执行者已失去所有权",
+        FailureCategory.CONTROL: "调查控制信号继续传播",
+    }
+    message = messages[decision.category]
+    if isinstance(error, RootInputBudgetExceeded):
+        stage = "综合" if error.operation == CallOperation.SYNTHESIZE else "独立审查"
+        detail = error.diagnostics
+        largest_bytes = max(layer.input_bytes for layer in detail.layers)
+        message = (
+            f"第 {error.round_number} 轮{stage}在模型预留前超过单次输入预算。"
+            f"最大占用层 {detail.largest_layer} 为 {largest_bytes} 字节，"
+            f"输入共 {detail.input_bytes} 字节，"
+            f"项目估算 {detail.estimated_input_tokens} Token，"
+            f"上限 {detail.input_token_capacity} Token。"
         )
-    if isinstance(error, CallBudgetExceeded):
-        return WorkItemError(
-            error_code=error.code, message="调查预算或固定模型配置阻止继续执行，停止自动重试"
-        )
-    error_code = type(error).__name__[:100] or "worker_error"
-    message = "调查处理器调用超时" if isinstance(error, TimeoutError) else "调查处理器执行失败"
-    return WorkItemError(error_code=error_code, message=message)
+    elif isinstance(
+        error, (ReviewOutputRejected, ReviewEvidenceConflict, SynthesisEvidenceConflict)
+    ):
+        message = str(error)
+    return WorkItemError(error_code=decision.error_code, message=message)

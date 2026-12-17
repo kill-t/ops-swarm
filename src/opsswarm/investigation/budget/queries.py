@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
@@ -15,13 +15,15 @@ from opsswarm.investigation.budget.contracts import (
     CallBudgetSnapshot,
     CallReservationRecord,
 )
+from opsswarm.investigation.budget.input_diagnostics import InputDiagnostics, diagnose_input
 from opsswarm.investigation.budget.model_contracts import (
     ModelAllocation,
     ModelBudgetPolicy,
     ReportedModelUsage,
 )
 from opsswarm.investigation.budget.model_policy import summarize_model_usage
-from opsswarm.investigation.budget.tables import CallReservationRow
+from opsswarm.investigation.budget.reported_usage import CallUsageDiagnostics, ReportedUsageDetails
+from opsswarm.investigation.budget.tables import CallReservationRow, ReportedUsageDetailsRow
 from opsswarm.investigation.context.contracts import ContextManifest
 from opsswarm.investigation.coordination.contracts import CoordinationModelInput
 from opsswarm.investigation.errors import InvestigationRunNotFound
@@ -29,9 +31,14 @@ from opsswarm.investigation.loop.contracts import (
     MODEL_INPUT_ADAPTER,
     AnyModelInput,
     CallInteraction,
+    EvidenceToolRequest,
 )
+from opsswarm.investigation.loop.ledger import EVIDENCE_READ_OPERATIONS
+from opsswarm.investigation.loop.read_progress import EvidenceReadProgress, diagnose_read_progress
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.investigation.tasks.errors import TaskFactConflict
+from opsswarm.investigation.tasks.records import TaskAttemptRecord
+from opsswarm.investigation.tasks.tables import AgentTaskAttemptRow
 
 if TYPE_CHECKING:
     from opsswarm.investigation.candidate.contracts import CandidateManifest
@@ -73,6 +80,99 @@ class CallBudgetQueries:
                 raise InvestigationRunNotFound(run_id)
             return await read_budget_snapshot(session, run)
 
+    async def get_usage_diagnostics(
+        self, run_id: UUID, call_id: UUID
+    ) -> CallUsageDiagnostics | None:
+        async with self._factory() as session:
+            call = CallReservationRow
+            result = await session.execute(
+                select(call.kind, call.model_allocation, call.model_usage, ReportedUsageDetailsRow)
+                .outerjoin(ReportedUsageDetailsRow, ReportedUsageDetailsRow.call_id == call.id)
+                .where(call.investigation_run_id == run_id, call.id == call_id)
+            )
+            row = result.one_or_none()
+            if row is None:
+                raise TaskFactConflict("call_usage_not_found", "该运行不存在指定调用")
+            kind, allocation, reported, details = row
+            if kind != "model":
+                return None
+            estimated = (
+                ModelAllocation.model_validate(allocation).estimated_input_tokens
+                if allocation is not None
+                else None
+            )
+            usage = ReportedModelUsage.model_validate(reported) if reported is not None else None
+            return CallUsageDiagnostics(
+                usage=usage,
+                details=(
+                    ReportedUsageDetails.model_validate(details, from_attributes=True)
+                    if details is not None
+                    else None
+                ),
+                estimated_input_tokens=estimated,
+                reported_input_minus_estimate=(
+                    usage.input_tokens - estimated
+                    if usage is not None and estimated is not None
+                    else None
+                ),
+            )
+
+    async def get_evidence_read_progress(self, run_id: UUID) -> EvidenceReadProgress:
+        async with self._factory() as session:
+            await session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
+            run = await session.get(InvestigationRunRow, run_id)
+            if run is None:
+                raise InvestigationRunNotFound(run_id)
+            snapshot = await read_budget_snapshot(session, run)
+            read_ids = [
+                call.id for call in snapshot.calls if call.operation in EVIDENCE_READ_OPERATIONS
+            ]
+            interactions: dict[UUID, tuple[EvidenceToolRequest | None, object]] = {}
+            source_inputs: dict[UUID, object] = {}
+            if read_ids:
+                rows = await session.execute(
+                    select(
+                        CallReservationRow.id,
+                        CallReservationRow.tool_request,
+                        CallReservationRow.call_result,
+                    ).where(
+                        CallReservationRow.investigation_run_id == run_id,
+                        CallReservationRow.id.in_(read_ids),
+                    )
+                )
+                source_ids: set[UUID] = set()
+                for call_id, raw_request, result in rows:
+                    try:
+                        tool_request = EvidenceToolRequest.model_validate(raw_request)
+                    except ValueError:
+                        interactions[call_id] = (None, result)
+                    else:
+                        interactions[call_id] = (tool_request, result)
+                        source_ids.add(tool_request.source_call_id)
+                if source_ids:
+                    inputs = await session.execute(
+                        select(CallReservationRow.id, CallReservationRow.model_input).where(
+                            CallReservationRow.investigation_run_id == run_id,
+                            CallReservationRow.id.in_(source_ids),
+                        )
+                    )
+                    source_inputs = {call_id: payload for call_id, payload in inputs}
+            attempts = await session.scalars(
+                select(AgentTaskAttemptRow).where(
+                    AgentTaskAttemptRow.investigation_run_id == run_id
+                )
+            )
+            return diagnose_read_progress(
+                snapshot,
+                interactions,
+                source_inputs,
+                tuple(
+                    TaskAttemptRecord.model_validate(row, from_attributes=True) for row in attempts
+                ),
+            )
+
     async def get_model_input(self, run_id: UUID, call_id: UUID) -> AnyModelInput | None:
         async with self._factory() as session:
             run = await session.get(InvestigationRunRow, run_id)
@@ -92,6 +192,42 @@ class CallBudgetQueries:
                 if row.model_input is not None
                 else None
             )
+
+    async def get_input_diagnostics(self, run_id: UUID, call_id: UUID) -> InputDiagnostics | None:
+        """按原运行预算解释已存输入，不重建新输入、不创建预留或更改账本。"""
+
+        async with self._factory() as session:
+            run = await session.get(InvestigationRunRow, run_id)
+            if run is None:
+                raise InvestigationRunNotFound(run_id)
+            row = await session.scalar(
+                select(CallReservationRow).where(
+                    CallReservationRow.investigation_run_id == run_id,
+                    CallReservationRow.id == call_id,
+                )
+            )
+            if row is None:
+                raise TaskFactConflict("model_input_not_found", "该运行不存在指定调用")
+            await _validate_experience_context(session, run, row)
+            if row.model_input is None:
+                return None
+            try:
+                inputs = MODEL_INPUT_ADAPTER.validate_python(row.model_input)
+                policy = ModelBudgetPolicy.model_validate(run.model_budget)
+                allocation = ModelAllocation.model_validate(row.model_allocation)
+                diagnostics = diagnose_input(policy, inputs)
+            except ValueError:
+                raise TaskFactConflict(
+                    "model_input_diagnostics_corrupt", "调用输入或原预算无法校验"
+                ) from None
+            if (
+                diagnostics.input_sha256 != allocation.input_sha256
+                or diagnostics.input_bytes != allocation.input_bytes
+                or diagnostics.estimated_input_tokens != allocation.estimated_input_tokens
+                or diagnostics.output_token_limit != allocation.output_token_limit
+            ):
+                raise TaskFactConflict("model_input_diagnostics_corrupt", "调用输入与原分配不一致")
+            return diagnostics
 
     async def get_interaction(self, run_id: UUID, call_id: UUID) -> CallInteraction:
         async with self._factory() as session:
@@ -223,23 +359,27 @@ async def _validate_experience_context(
 
 
 async def read_budget_snapshot(
-    session: AsyncSession, run: InvestigationRunRow
+    session: AsyncSession, run: InvestigationRunRow, *, through_sequence: int | None = None
 ) -> CallBudgetSnapshot:
     """在调用方事务中读取原账本，准备诊断不创建第二套额度。"""
     policy = (
         CallBudgetPolicy.model_validate(run.call_budget) if run.call_budget is not None else None
     )
     model_policy = ModelBudgetPolicy.model_validate(run.model_budget) if run.model_budget else None
-    rows = list(
-        await session.scalars(
-            select(CallReservationRow)
-            .options(defer(CallReservationRow.model_input))
-            .where(
-                CallReservationRow.investigation_run_id == run.id,
-            )
-            .order_by(CallReservationRow.sequence)
+    query = (
+        select(CallReservationRow)
+        .options(
+            defer(CallReservationRow.model_input),
+            defer(CallReservationRow.context_manifest),
+            defer(CallReservationRow.tool_request),
+            defer(CallReservationRow.call_result),
         )
+        .where(CallReservationRow.investigation_run_id == run.id)
+        .order_by(CallReservationRow.sequence)
     )
+    if through_sequence is not None:
+        query = query.where(CallReservationRow.sequence <= through_sequence)
+    rows = list(await session.scalars(query))
     return CallBudgetSnapshot(
         investigation_run_id=run.id,
         policy=policy,

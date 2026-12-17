@@ -3,6 +3,18 @@
 import json
 from typing import Literal
 
+from opsswarm.agents.memory.summary_projection import (
+    INPUT_VIEW_FIELD,
+    render_root_messages,
+    restore_root_payload,
+    summary_payload,
+)
+from opsswarm.agents.memory.working_summaries import (
+    WORKING_SUMMARIES_FIELD,
+    read_working_summaries,
+    restore_reports_from_working_summaries,
+    working_summary_materials,
+)
 from opsswarm.investigation.budget.contracts import CallOperation
 from opsswarm.investigation.budget.model_contracts import (
     ModelBudgetPolicy,
@@ -10,24 +22,36 @@ from opsswarm.investigation.budget.model_contracts import (
     TextModelMessage,
 )
 from opsswarm.investigation.budget.model_policy import allocate_input
-from opsswarm.investigation.budget.policy import CallBudgetExceeded
-from opsswarm.investigation.context.catalog import catalog_group
 from opsswarm.investigation.context.contracts import (
     ContextManifest,
-    ContextMaterial,
     ContextPacket,
     ContextSources,
 )
-from opsswarm.investigation.context.hashing import content_hash
+from opsswarm.investigation.context.deployment_evidence_view import (
+    EVIDENCE_VIEW_FIELD,
+    ROOT_DEPLOYMENT_VIEW_POLICIES,
+    SYNTHESIS_EVIDENCE_PROMPT,
+    ReviewEvidencePromptVersion,
+    deployment_evidence_payload,
+    restore_deployment_evidence,
+)
 from opsswarm.investigation.context.prompts import (
     FOLLOW_UP_OPEN_HYPOTHESIS_PROMPT,
     OPEN_HYPOTHESIS_PROMPT,
     SUMMARY_PROMPT,
     THIRD_ROUND_OPEN_HYPOTHESIS_PROMPT,
 )
+from opsswarm.investigation.context.summary_policy import (
+    PROJECTION_PROMPTS,
+    SUMMARY_INPUT_POLICY,
+    ProjectionPromptVersion,
+)
 from opsswarm.investigation.context.validation import validate_context
+from opsswarm.investigation.synthesis.abstention import (
+    SYNTHESIS_OUTCOME_POLICY,
+    SYNTHESIS_OUTCOME_PROMPT,
+)
 from opsswarm.investigation.tasks.errors import TaskFactConflict
-from opsswarm.investigation.working_summary.contracts import WorkingSummaryRecord
 
 SUMMARY_PROMPT_VERSION: Literal["summary-context-v1"] = "summary-context-v1"
 OPEN_HYPOTHESIS_PROMPT_VERSION: Literal["open-hypothesis-synthesis-v1"] = (
@@ -54,33 +78,17 @@ class SummaryContextBuilder:
         ):
             raise TaskFactConflict("context_operation_invalid", "工作摘要仅供新版综合节点消费")
         tasks = sorted(sources.tasks, key=lambda task: task.assignment.role.value)
-        summaries: list[WorkingSummaryRecord] = []
-        for task in tasks:
-            try:
-                if task.working_summary is None:
-                    raise ValueError("缺少工作摘要")
-                record = WorkingSummaryRecord.model_validate(
-                    task.working_summary.model_dump(mode="json")
-                )
-                summary = record.summary
-                if (
-                    task.result is None
-                    or record.task_id != task.task_id
-                    or record.investigation_run_id != sources.run_id
-                    or record.attempt_id != task.result.attempt_id
-                    or summary.assignment != task.assignment
-                    or summary.report != task.result.result.report
-                    or summary.result_sha256 != content_hash(task.result.result)
-                    or task.evidence.content_sha256 != content_hash(task.evidence.snapshot)
-                    or summary.evidence_catalog != catalog_group(task.evidence)
-                ):
-                    raise ValueError("摘要不匹配当前业务材料")
-            except ValueError:
-                raise TaskFactConflict(
-                    "context_summary_mismatch", "综合需要与任务、结果和证据一致的工作摘要"
-                ) from None
-            # 原始调用及工具配对由加载器和预留事务重算；本层不从摘要推断调用真实性。
-            summaries.append(record)
+        project_evidence = (
+            sources.review_evidence_policy in ROOT_DEPLOYMENT_VIEW_POLICIES
+            and sources.workflow_version == "v3"
+            and sources.round_number == 1
+            and sources.summary_input_policy == SUMMARY_INPUT_POLICY
+        )
+        summaries = read_working_summaries(
+            tasks,
+            run_id=sources.run_id,
+            mismatch_message="综合需要与任务、结果和证据一致的工作摘要",
+        )
 
         normalized = supplied
         try:
@@ -92,16 +100,21 @@ class SummaryContextBuilder:
             payload = json.loads(supplied.messages[1].content)
             if not isinstance(payload, dict):
                 raise ValueError("上下文必须是对象")
-            if "working_summaries" in payload:
-                if "reports" in payload or not isinstance(payload["working_summaries"], list):
-                    raise ValueError("摘要与独立报告不能同时传入")
-                actual = [
-                    WorkingSummaryRecord.model_validate(value)
-                    for value in payload.pop("working_summaries")
-                ]
-                if actual != summaries:
-                    raise ValueError("已组装摘要与持久材料不符")
-                payload["reports"] = [s.summary.report.model_dump(mode="json") for s in summaries]
+            projected_input = INPUT_VIEW_FIELD in payload or EVIDENCE_VIEW_FIELD in payload
+            restore_root_payload(
+                payload, run_id=str(sources.run_id), policy=sources.summary_input_policy
+            )
+            if EVIDENCE_VIEW_FIELD in payload:
+                if not project_evidence:
+                    raise ValueError("综合证据视图超出固定策略范围")
+                frozen_evidence = sorted(
+                    (item for task in tasks for item in task.evidence.snapshot.evidence),
+                    key=lambda item: item.evidence_id,
+                )
+                restore_deployment_evidence(
+                    payload, [item.model_dump(mode="json") for item in frozen_evidence]
+                )
+            if restore_reports_from_working_summaries(payload, summaries) or projected_input:
                 normalized = supplied.model_copy(
                     update={
                         "messages": (
@@ -118,7 +131,7 @@ class SummaryContextBuilder:
                         )
                     }
                 )
-        except (ValueError, TypeError):
+        except (KeyError, ValueError, TypeError):
             raise TaskFactConflict(
                 "context_input_invalid", "无法解析或核对工作摘要上下文"
             ) from None
@@ -126,7 +139,7 @@ class SummaryContextBuilder:
         assembled: dict[str, object] = {
             "incident": sources.request.model_dump(mode="json"),
             "evidence": [e.model_dump(mode="json") for e in validated.evidence],
-            "working_summaries": [s.model_dump(mode="json") for s in summaries],
+            WORKING_SUMMARIES_FIELD: [s.model_dump(mode="json") for s in summaries],
             "task_context": {
                 "investigation_run_id": str(sources.run_id),
                 "tasks": [
@@ -150,7 +163,17 @@ class SummaryContextBuilder:
             if dynamic
             else SUMMARY_PROMPT
         )
-        prompt_version = (
+        prompt_version: (
+            ProjectionPromptVersion
+            | ReviewEvidencePromptVersion
+            | Literal[
+                "third-round-open-hypothesis-synthesis-v1",
+                "follow-up-open-hypothesis-synthesis-v1",
+                "open-hypothesis-synthesis-v1",
+                "summary-context-v1",
+                "synthesis-outcome-prompt-v1",
+            ]
+        ) = (
             THIRD_ROUND_OPEN_HYPOTHESIS_PROMPT_VERSION
             if third_round
             else FOLLOW_UP_OPEN_HYPOTHESIS_PROMPT_VERSION
@@ -159,58 +182,65 @@ class SummaryContextBuilder:
             if dynamic
             else SUMMARY_PROMPT_VERSION
         )
+        role_version: Literal[
+            "dynamic-third-round-synthesis-v1",
+            "dynamic-follow-up-synthesis-v1",
+            "dynamic-synthesis-v1",
+            "fixed-roles-v1",
+        ] = (
+            "dynamic-third-round-synthesis-v1"
+            if third_round
+            else "dynamic-follow-up-synthesis-v1"
+            if follow_up
+            else "dynamic-synthesis-v1"
+            if dynamic
+            else "fixed-roles-v1"
+        )
+        if sources.summary_input_policy is not None:
+            if not dynamic or sources.summary_input_policy != SUMMARY_INPUT_POLICY:
+                raise TaskFactConflict(
+                    "context_scope_mismatch", "根摘要投影仅支持固定的现场 v3 策略"
+                )
+            prompt_version = PROJECTION_PROMPTS[role_version]
+        if sources.synthesis_outcome_policy == SYNTHESIS_OUTCOME_POLICY:
+            prompt += (
+                "仅在证据支持具体原因时提交 hypothesis。若缺测、仅有反证或冲突未解，"
+                "改提交 abstention，记录同轮已知证据、反证、冲突和未解问题。"
+                "补查建议仅供工程师核对。"
+            )
         if supplied.structured_output_method == "json_mode":
             prompt += " 必须只输出符合下方 JSON Schema 的 JSON 对象。"
             assembled["output_json_schema"] = supplied.output_schema
-        serialized = json.dumps(
-            assembled, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+
+        prompt, root = summary_payload(
+            assembled, prompt, run_id=str(sources.run_id), policy=sources.summary_input_policy
         )
-        if len(serialized.encode("utf-8")) > 262144:
-            raise CallBudgetExceeded("model_input_too_large")
+        if project_evidence:
+            prompt_version = SYNTHESIS_EVIDENCE_PROMPT
+            prompt, root = deployment_evidence_payload(prompt, root)
+        if sources.synthesis_outcome_policy == SYNTHESIS_OUTCOME_POLICY:
+            prompt_version = SYNTHESIS_OUTCOME_PROMPT
         model_input = ModelInput(
-            messages=(
-                TextModelMessage(role="system", content=prompt),
-                TextModelMessage(
-                    role="user",
-                    content=serialized,
-                ),
-            ),
+            messages=render_root_messages(prompt, root),
             output_schema=supplied.output_schema,
             tool_schema=supplied.tool_schema,
             structured_output_method=supplied.structured_output_method,
         )
-        summary_by_task = {s.task_id: s for s in summaries}
-        materials = tuple(
-            ContextMaterial(
-                kind="task_working_summary",
-                material_id=material.material_id,
-                version=summary_by_task[material.material_id].version,
-                content_sha256=summary_by_task[material.material_id].content_sha256,
-                evidence_ids=summary_by_task[material.material_id].summary.read_evidence_ids,
-            )
-            if material.kind == "task_result"
-            else material
-            for material in validated.materials
-        )
+
+        materials = working_summary_materials(validated.materials, summaries)
         # 仅对实际发送的完整输入做一次预算检查；必要材料超限时整体拒绝，不裁剪。
         allocation = allocate_input(policy, model_input, prompt_version=prompt_version)
         return ContextPacket(
             model_input=model_input,
             manifest=ContextManifest(
-                version="summary-context-v1",
+                version=SUMMARY_INPUT_POLICY
+                if sources.summary_input_policy
+                else "summary-context-v1",
                 investigation_run_id=sources.run_id,
                 task_id=None,
                 role="synthesis",
                 workflow_version=sources.workflow_version,
-                role_version=(
-                    "dynamic-third-round-synthesis-v1"
-                    if third_round
-                    else "dynamic-follow-up-synthesis-v1"
-                    if follow_up
-                    else "dynamic-synthesis-v1"
-                    if dynamic
-                    else "fixed-roles-v1"
-                ),
+                role_version=role_version,
                 prompt_version=prompt_version,
                 evidence_policy_version=sources.evidence_policy_version,
                 materials=materials,

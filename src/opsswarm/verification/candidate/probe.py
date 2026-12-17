@@ -4,16 +4,23 @@ import asyncio
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 
 import httpx2
 
 from opsswarm.fault_lab.models import OrderResponse
-from opsswarm.verification.candidate.contracts import PROBE_ORDER_ID, PROBE_PATH, ProbeObservation
+from opsswarm.verification.candidate.contracts import (
+    PROBE_ORDER_ID,
+    PROBE_PATH,
+    PROBE_SOURCE_V2,
+    ProbeObservation,
+)
 from opsswarm.verification.candidate.policy import validate_observation
 from opsswarm.verification.settings import VerificationSettings
 
 MAX_RESPONSE_BYTES = 16 * 1024
+EXPECTED_AMOUNT = Decimal("99.00")
 
 
 class ProbeFailure(ValueError):
@@ -105,18 +112,23 @@ class Probe:
                         payload,
                         object_pairs_hook=_unique_object,
                         parse_constant=_reject_constant,
+                        parse_float=Decimal,
                     )
                     if not isinstance(raw, dict) or set(raw) != set(OrderResponse.model_fields):
                         raise ValueError("缺少明确订单字段")
-                    # JSON 模式保留 Decimal 的严格 JSON 数值/字符串语义。
+                    # 避免二进制浮点舍入把接近预期的错误金额判成正确。
+                    if isinstance(raw["amount"], Decimal):
+                        raw["amount"] = str(raw["amount"])
                     order = OrderResponse.model_validate_json(json.dumps(raw), strict=True)
                     if order.order_id != PROBE_ORDER_ID or not order.amount.is_finite():
                         raise ValueError("业务订单身份或金额不合法")
-                    order_id, value = PROBE_ORDER_ID, 0.0
+                    order_id = PROBE_ORDER_ID
+                    value = 0.0 if order.amount == EXPECTED_AMOUNT else 1.0
                 else:
                     raise ProbeFailure("probe_unexpected_status")
                 observed_at = self._clock()
                 observation = ProbeObservation(
+                    source=PROBE_SOURCE_V2,
                     requested_at=requested_at,
                     observed_at=observed_at,
                     http_status=status,
@@ -130,5 +142,5 @@ class Probe:
             raise ProbeFailure("probe_timeout") from None
         except httpx2.HTTPError:
             raise ProbeFailure("probe_unavailable") from None
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, TypeError, OverflowError, InvalidOperation):
             raise ProbeFailure("probe_invalid_response") from None

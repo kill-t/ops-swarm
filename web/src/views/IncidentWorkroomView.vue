@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, watch } from "vue";
+import ConsoleIcon from "../components/ConsoleIcon.vue";
+import type { Incident } from "../types/incidents";
+import { computed, ref, onMounted, onUnmounted, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
 import IncidentDetail from "../components/IncidentDetail.vue";
@@ -8,9 +10,17 @@ import { useIncidentStore } from "../stores/incident-store";
 import { useReportActionItemStore } from "../stores/report-action-item-store";
 import { operatorIdentity } from "../services/operator-session";
 
+const groups = [
+  { label: "已加载事故", icon: "queue", match: () => true },
+  { label: "处理中", icon: "pulse", match: (i: Incident) => !["resolved", "closed", "awaiting_approval"].includes(i.status) },
+  { label: "待审批", icon: "clock", match: (i: Incident) => i.status === "awaiting_approval" },
+  { label: "已恢复 / 关闭", icon: "check", match: (i: Incident) => ["resolved", "closed"].includes(i.status) },
+] as const;
+const group = ref(0);
 const route = useRoute();
 const router = useRouter();
 const store = useIncidentStore();
+const queues = computed(() => groups.map(item => store.incidents.filter(item.match)));
 const followUpStore = useReportActionItemStore();
 
 function routeIncidentId(): string | null {
@@ -33,7 +43,10 @@ async function loadIncidents(): Promise<void> {
 }
 
 onMounted(loadIncidents);
-watch(operatorIdentity, loadIncidents);
+watch(operatorIdentity, () => {
+  store.clearList();
+  void loadIncidents();
+});
 
 watch(
   [() => route.params.incidentId, operatorIdentity],
@@ -61,20 +74,32 @@ watch(
 );
 
 onUnmounted(() => {
+  store.clearList();
   store.clearSelection();
   followUpStore.clear();
 });
 </script>
 
 <template>
+  <section class="overview" aria-label="按已加载事故筛选">
+    <button v-for="(item, index) in groups" :key="item.icon" type="button"
+      :aria-pressed="group === index" @click="group = index">
+      <ConsoleIcon :name="item.icon" />
+      <span>{{ item.label }}</span>
+      <strong>{{ !store.incidents.length && (store.listLoading || store.listError) ? "—" : queues[index]?.length }}</strong>
+    </button>
+  </section>
   <div class="workroom-layout">
     <IncidentList
-      :incidents="store.incidents"
+      :incidents="queues[group] ?? []"
+      :filtered="group !== 0"
       :selected-incident-id="store.selectedIncidentId"
       :loading="store.listLoading"
       :error="store.listError"
       @select="selectIncident"
-      @refresh="store.loadIncidents"
+      :has-more="store.nextBefore !== null"
+      @load-more="store.loadIncidents(true)"
+      @refresh="loadIncidents"
     />
     <IncidentDetail
       :incident="store.selectedIncident"
@@ -92,6 +117,9 @@ onUnmounted(() => {
       :evidence-board="store.evidenceBoard"
       :evidence-board-loading="store.evidenceBoardLoading"
       :evidence-board-error="store.evidenceBoardError"
+      :starting="store.starting"
+      :start-error="store.startError"
+      :start-notice="store.startNotice"
       :close-loading="store.closeLoading"
       :close-error="store.closeError"
       :close-message="store.closeMessage"
@@ -106,6 +134,7 @@ onUnmounted(() => {
       :report-action-items-error="followUpStore.error"
       :report-action-items-message="followUpStore.message"
       @refresh-workroom="store.refreshSelectedWorkroom"
+      @start-investigation="store.startSelected"
       @close-incident="store.closeSelected"
       @generate-report="store.generateSelectedReport"
       @refresh-report="store.refreshSelectedReport"

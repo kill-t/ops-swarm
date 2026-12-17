@@ -1,10 +1,12 @@
 """完整文本输入估算、保守占用和模型预算的确定性判定。"""
 
-import hashlib
-import json
 from collections.abc import Sequence
 from decimal import ROUND_CEILING, Decimal
 
+from opsswarm.investigation.budget.input_diagnostics import (
+    ModelInputBudgetExceeded,
+    diagnose_input,
+)
 from opsswarm.investigation.budget.model_contracts import (
     ModelAllocation,
     ModelBudgetPolicy,
@@ -29,28 +31,14 @@ def estimate_cost(profile: ModelProfile, inputs: int, outputs: int) -> Decimal:
 def allocate_input(
     policy: ModelBudgetPolicy, model_input: AnyModelInput, *, prompt_version: str
 ) -> ModelAllocation:
-    payload = json.dumps(
-        model_input.model_dump(mode="json"),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    if len(payload) > 262144:
-        raise CallBudgetExceeded("model_input_too_large")
-    estimated = len(payload) + 256
-    if estimated > policy.max_input_tokens_per_call:
-        raise CallBudgetExceeded("model_input_budget_exceeded")
-    if (
-        estimated + policy.max_output_tokens_per_call + policy.safety_margin_tokens
-        > policy.profile.context_window_tokens
-    ):
-        raise CallBudgetExceeded("model_window_exceeded")
-    if model_input.structured_output_method != policy.profile.structured_output_method:
-        raise CallBudgetExceeded("model_budget_profile_mismatch")
+    diagnostics = diagnose_input(policy, model_input)
+    if diagnostics.violations:
+        raise ModelInputBudgetExceeded(diagnostics)
+    estimated = diagnostics.estimated_input_tokens
     return ModelAllocation(
         prompt_version=prompt_version,
-        input_sha256=hashlib.sha256(payload).hexdigest(),
-        input_bytes=len(payload),
+        input_sha256=diagnostics.input_sha256,
+        input_bytes=diagnostics.input_bytes,
         estimated_input_tokens=estimated,
         output_token_limit=policy.max_output_tokens_per_call,
         reserved_cost_usd=estimate_cost(

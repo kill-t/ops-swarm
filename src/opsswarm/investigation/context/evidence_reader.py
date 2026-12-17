@@ -46,11 +46,15 @@ class ContextEvidenceReader:
             )
         refs = self._references(manifest)
         ids = {r.material_id for r in refs}
+        root = manifest.role in ("synthesis", "reviewer")
+        expected_count = (
+            1 <= len(refs) <= 3 if manifest.workflow_version == "v3" else len(refs) == 3
+        )
         if (
             manifest.investigation_run_id != self._run_id
             or len(ids) != len(refs)
-            or (manifest.role == "synthesis" and (manifest.task_id is not None or len(refs) != 3))
-            or (manifest.role != "synthesis" and (len(refs) != 1 or ids != {manifest.task_id}))
+            or (root and (manifest.task_id is not None or not expected_count))
+            or (not root and (len(refs) != 1 or ids != {manifest.task_id}))
         ):
             raise TaskFactConflict("context_evidence_corrupt", "调用清单的专业范围不一致")
         return manifest
@@ -74,7 +78,7 @@ class ContextEvidenceReader:
             or snapshot.version != ref.version
             or snapshot.version != manifest.evidence_policy_version
             or tuple(e.evidence_id for e in snapshot.evidence) != ref.evidence_ids
-            or (manifest.role != "synthesis" and snapshot.role != manifest.role)
+            or (manifest.role not in ("synthesis", "reviewer") and snapshot.role != manifest.role)
         ):
             raise TaskFactConflict("context_evidence_corrupt", "材料与调用时记录的版本或范围不一致")
         return record
@@ -91,7 +95,11 @@ class ContextEvidenceReader:
         for ref in self._references(manifest):
             record = await self._record(manifest, ref)
             groups.append(catalog_group(record))
-        if manifest.role == "synthesis" and {g.role for g in groups} != set(EvidenceKind):
+        if (
+            manifest.role == "synthesis"
+            and manifest.workflow_version == "v2"
+            and {g.role for g in groups} != set(EvidenceKind)
+        ):
             raise TaskFactConflict("context_evidence_corrupt", "综合清单没有完整的专业范围")
         return EvidenceCatalog(
             investigation_run_id=self._run_id,

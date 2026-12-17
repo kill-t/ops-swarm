@@ -60,11 +60,6 @@ class ReflowRequestView(HumanWaitModel):
     availability: RequestAvailability
 
 
-class ReflowRequestSubmissionResult(HumanWaitModel):
-    applied: bool
-    request: ReflowRequestView
-
-
 class ReflowRequestAuditRecord(HumanWaitModel):
     cursor: int
     authorization_id: UUID

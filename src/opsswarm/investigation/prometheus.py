@@ -21,6 +21,7 @@ from opsswarm.investigation.errors import (
     UnsupportedInvestigationTarget,
 )
 from opsswarm.investigation.models import EvidenceKind, EvidenceObservation
+from opsswarm.investigation.response_body import read_evidence_body
 from opsswarm.observation_window import ObservationWindow
 
 DEFAULT_PROMETHEUS_BASE_URL = "http://127.0.0.1:19090"
@@ -41,6 +42,8 @@ PROMETHEUS_METRIC_NAMES = MappingProxyType(
 )
 MAX_LOOKBACK_MINUTES = 60
 MAX_SAMPLES_PER_SERIES = 121
+# 固定指标窗口的采样和标签可容纳在该上限内。
+MAX_PROMETHEUS_RESPONSE_BYTES = 256 * 1024
 MAX_FUTURE_CLOCK_SKEW_SECONDS = 5.0
 
 
@@ -290,7 +293,19 @@ class PrometheusOnlyInvestigationDataSource:
         params: dict[str, str | int],
     ) -> object:
         try:
-            response = client.get(path, params=params)
+            with client.stream("GET", path, params=params) as response:
+                if not 200 <= response.status_code < 300:
+                    raise InvestigationDataSourceFailure(
+                        error_code="prometheus_unexpected_status",
+                        message="Prometheus 调查查询返回了非预期状态",
+                        http_status=response.status_code,
+                    )
+                payload = read_evidence_body(
+                    response,
+                    limit=MAX_PROMETHEUS_RESPONSE_BYTES,
+                    source_code="prometheus",
+                    source_label="Prometheus 调查",
+                )
         except httpx2.TimeoutException as error:
             raise InvestigationDataSourceFailure(
                 error_code="prometheus_query_timeout",
@@ -301,14 +316,8 @@ class PrometheusOnlyInvestigationDataSource:
                 error_code="prometheus_query_unavailable",
                 message="Prometheus 调查查询不可用",
             ) from error
-        if not 200 <= response.status_code < 300:
-            raise InvestigationDataSourceFailure(
-                error_code="prometheus_unexpected_status",
-                message="Prometheus 调查查询返回了非预期状态",
-                http_status=response.status_code,
-            )
         try:
-            return response.json()
+            return json.loads(payload)
         except ValueError as error:
             raise InvestigationDataSourceFailure(
                 error_code="prometheus_invalid_response",

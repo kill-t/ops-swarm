@@ -48,14 +48,114 @@ class InvestigationRunRow(Base):
     __tablename__ = "investigation_runs"
     __table_args__ = (
         CheckConstraint(
-            "reflow_input_policy IS NULL OR (reflow_input_policy='reflow-projection-v1' "
+            "repeat_read_hint_policy IS NULL OR "
+            "(repeat_read_hint_policy IS NOT DISTINCT FROM 'repeat-read-hint-v1' AND "
+            "workflow_version IS NOT DISTINCT FROM 'v3' AND "
+            "graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' AND "
+            "data_source_mode IS NOT DISTINCT FROM 'live' AND "
+            "context_policy_version IS NOT DISTINCT FROM 'summary-context-v1' AND "
+            "evidence_policy_version IS NOT DISTINCT FROM 'task-evidence-live-dynamic-mcp-v1' AND "
+            "evidence_history_policy IS NOT DISTINCT FROM 'evidence-history-dedup-v2' AND "
+            "evidence_repeat_policy IS NOT DISTINCT FROM "
+            "CASE WHEN evidence_read_policy IS NULL THEN 'evidence-repeat-v1' "
+            "ELSE 'evidence-repeat-page-v2' END)",
+            name="ck_investigation_runs_repeat_read_hint_policy",
+        ),
+        CheckConstraint(
+            "specialist_correction_policy IS NULL OR "
+            "(specialist_correction_policy IN "
+            "('single-tool-correction-v1', 'single-tool-correction-v2') AND "
+            "workflow_version IS NOT DISTINCT FROM 'v3' AND "
+            "graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' AND "
+            "data_source_mode IS NOT DISTINCT FROM 'live' AND "
+            "context_policy_version IS NOT DISTINCT FROM 'summary-context-v1' AND "
+            "evidence_policy_version IS NOT DISTINCT FROM 'task-evidence-live-dynamic-mcp-v1' AND "
+            "evidence_history_policy IS NOT DISTINCT FROM 'evidence-history-dedup-v2')",
+            name="ck_investigation_runs_specialist_correction_policy",
+        ),
+        CheckConstraint(
+            "coordination_input_policy IS NULL OR "
+            "(coordination_input_policy IS NOT DISTINCT FROM 'coordination-role-keys-v1' AND "
+            "workflow_version IS NOT DISTINCT FROM 'v3' AND "
+            "graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' AND "
+            "data_source_mode IS NOT DISTINCT FROM 'live' AND "
+            "context_policy_version IS NOT DISTINCT FROM 'summary-context-v1' AND "
+            "evidence_policy_version IS NOT DISTINCT FROM 'task-evidence-live-dynamic-mcp-v1')",
+            name="ck_investigation_runs_coordination_input_policy",
+        ),
+        CheckConstraint(
+            "review_evidence_policy IS NULL OR "
+            "(review_evidence_policy IN ('deployment-artifact-refs-v1', 'deployment-root-refs-v1', "
+            "'deployment-root-refs-v2', 'review-summary-facts-v1', 'review-claim-citations-v1') "
+            "AND summary_input_policy IS NOT DISTINCT FROM 'summary-projection-v1')",
+            name="ck_investigation_runs_review_evidence_policy",
+        ),
+        CheckConstraint(
+            "summary_input_policy IS NULL OR "
+            "(summary_input_policy IS NOT DISTINCT FROM 'summary-projection-v1' AND "
+            "workflow_version IS NOT DISTINCT FROM 'v3' AND "
+            "graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' AND "
+            "data_source_mode IS NOT DISTINCT FROM 'live' AND "
+            "context_policy_version IS NOT DISTINCT FROM 'summary-context-v1' AND "
+            "evidence_policy_version IS NOT DISTINCT FROM 'task-evidence-live-dynamic-mcp-v1' "
+            "AND COALESCE(working_summary_policy_version, '') IN "
+            "('task-working-summary-v1', 'task-working-summary-page-v2'))",
+            name="ck_investigation_runs_summary_input_policy",
+        ),
+        CheckConstraint(
+            "synthesis_outcome_policy IS NULL OR "
+            "(synthesis_outcome_policy = 'synthesis-outcome-v1' AND workflow_version = 'v3' "
+            "AND graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' "
+            "AND data_source_mode = 'live')",
+            name="ck_investigation_runs_synthesis_outcome_policy",
+        ),
+        CheckConstraint(
+            "follow_up_scope_policy IS NULL OR "
+            "(follow_up_scope_policy = 'follow-up-scope-v1' AND workflow_version = 'v3' "
+            "AND graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' "
+            "AND data_source_mode = 'live')",
+            name="ck_investigation_runs_follow_up_scope_policy",
+        ),
+        CheckConstraint(
+            "(evidence_read_policy IS NULL AND "
+            "working_summary_policy_version IS DISTINCT FROM 'task-working-summary-page-v2' AND "
+            "evidence_repeat_policy IS DISTINCT FROM 'evidence-repeat-page-v2') OR "
+            "(evidence_read_policy IS NOT DISTINCT FROM 'evidence-page-v1' AND "
+            "workflow_version IS NOT DISTINCT FROM 'v3' AND "
+            "graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' AND "
+            "data_source_mode IS NOT DISTINCT FROM 'live' AND "
+            "context_policy_version IS NOT DISTINCT FROM 'summary-context-v1' AND "
+            "evidence_history_policy IS NOT DISTINCT FROM 'evidence-history-dedup-v2' AND "
+            "evidence_repeat_policy IS NOT DISTINCT FROM 'evidence-repeat-page-v2' AND "
+            "working_summary_policy_version IS NOT DISTINCT FROM 'task-working-summary-page-v2')",
+            name="ck_investigation_runs_evidence_read_policy",
+        ),
+        CheckConstraint(
+            "evidence_repeat_policy IS NULL OR "
+            "(evidence_repeat_policy IN ('evidence-repeat-v1', 'evidence-repeat-page-v2') AND "
+            "graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' AND "
+            "context_policy_version IS NOT DISTINCT FROM 'summary-context-v1')",
+            name="ck_investigation_runs_evidence_repeat_policy",
+        ),
+        CheckConstraint(
+            "evidence_history_policy IS NULL OR "
+            "(evidence_history_policy IN "
+            "('evidence-history-preview-v1', 'evidence-history-dedup-v2') AND "
+            "graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' AND "
+            "context_policy_version IS NOT DISTINCT FROM 'summary-context-v1')",
+            name="ck_investigation_runs_evidence_history_policy",
+        ),
+        CheckConstraint(
+            "reflow_input_policy IS NULL OR (reflow_input_policy IN "
+            "('reflow-projection-v1', 'reflow-projection-v2') "
             "AND graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16')",
             name="ck_investigation_runs_reflow_input_policy",
         ),
         CheckConstraint(
             "(working_summary_policy_version IS NULL AND "
             "context_policy_version IS DISTINCT FROM 'summary-context-v1') OR "
-            "(COALESCE(working_summary_policy_version, '') = 'task-working-summary-v1' AND "
+            "(COALESCE(working_summary_policy_version, '') IN "
+            "('task-working-summary-v1', 'task-working-summary-page-v2') AND "
             "COALESCE(context_policy_version, '') IN "
             "('evidence-read-v1', 'summary-context-v1'))",
             name="ck_investigation_runs_working_summary_policy",
@@ -106,6 +206,14 @@ class InvestigationRunRow(Base):
             name="ck_investigation_runs_model_budget",
         ),
         CheckConstraint(
+            "alert_title_view IS NULL OR ("
+            "graph_version IS NOT DISTINCT FROM 'dynamic-investigation-graph-v16' AND "
+            "jsonb_typeof(alert_title_view) = 'object' AND "
+            "octet_length(alert_title_view::text) <= 2048 AND "
+            "(alert_title_view ->> 'version') IS NOT DISTINCT FROM 'alert-title-view-v1')",
+            name="ck_investigation_runs_alert_title_view",
+        ),
+        CheckConstraint(
             "call_budget IS NULL OR (workflow_version IN ('v2', 'v3') AND "
             "jsonb_typeof(call_budget) = 'object' AND octet_length(call_budget::text) <= 8192)",
             name="ck_investigation_runs_call_budget",
@@ -141,7 +249,8 @@ class InvestigationRunRow(Base):
             "COALESCE(coordination_policy_version, '') = 'dynamic-coordination-v1' AND "
             "call_budget IS NOT NULL AND model_budget IS NOT NULL AND "
             "COALESCE(context_policy_version, '') = 'summary-context-v1' AND "
-            "COALESCE(working_summary_policy_version, '') = 'task-working-summary-v1' AND "
+            "COALESCE(working_summary_policy_version, '') IN "
+            "('task-working-summary-v1', 'task-working-summary-page-v2') AND "
             "prompt_version = 'summary-context-v1' AND COALESCE(model_budget #>> "
             "'{profile,structured_output_method}', '') = 'function_calling')",
             name="ck_investigation_runs_dynamic_policy",
@@ -164,7 +273,8 @@ class InvestigationRunRow(Base):
             "COALESCE(coordination_policy_version, '') = 'dynamic-coordination-v1' AND "
             "call_budget IS NOT NULL AND model_budget IS NOT NULL AND "
             "COALESCE(context_policy_version, '') = 'summary-context-v1' AND "
-            "COALESCE(working_summary_policy_version, '') = 'task-working-summary-v1' AND "
+            "COALESCE(working_summary_policy_version, '') IN "
+            "('task-working-summary-v1', 'task-working-summary-page-v2') AND "
             "prompt_version = 'summary-context-v1' AND COALESCE(model_budget #>> "
             "'{profile,structured_output_method}', '') = 'function_calling')",
             name="ck_investigation_runs_coordination_experience_policy",
@@ -281,11 +391,22 @@ class InvestigationRunRow(Base):
     prompt_version: Mapped[str] = mapped_column(String(100), nullable=False)
     working_summary_policy_version: Mapped[str | None] = mapped_column(String(32))
     reflow_input_policy: Mapped[str | None] = mapped_column(String(32))
+    evidence_history_policy: Mapped[str | None] = mapped_column(String(32))
+    evidence_repeat_policy: Mapped[str | None] = mapped_column(String(32))
+    evidence_read_policy: Mapped[str | None] = mapped_column(String(32))
+    synthesis_outcome_policy: Mapped[str | None] = mapped_column(String(32))
+    follow_up_scope_policy: Mapped[str | None] = mapped_column(String(32))
+    summary_input_policy: Mapped[str | None] = mapped_column(String(32))
+    coordination_input_policy: Mapped[str | None] = mapped_column(String(32))
+    specialist_correction_policy: Mapped[str | None] = mapped_column(String(32))
+    review_evidence_policy: Mapped[str | None] = mapped_column(String(32))
+    repeat_read_hint_policy: Mapped[str | None] = mapped_column(String(32))
     context_policy_version: Mapped[str | None] = mapped_column(String(32))
     evidence_policy_version: Mapped[str | None] = mapped_column(String(40))
     observation_cutoff_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     call_budget: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     model_budget: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    alert_title_view: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     workflow_version: Mapped[str] = mapped_column(String(16), nullable=False, server_default="v1")
     graph_version: Mapped[str | None] = mapped_column(String(64))
     coordination_policy_version: Mapped[str | None] = mapped_column(String(32))

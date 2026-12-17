@@ -5,6 +5,7 @@ from opsswarm.reports.errors import (
     IncidentReportIntegrityViolation,
     IncidentReportNotFound,
     IncidentReportNotReady,
+    IncidentReportSourceInvalid,
     IncidentReportTooLarge,
 )
 from opsswarm.reports.models import (
@@ -25,6 +26,7 @@ __all__ = [
     "IncidentReportIntegrityViolation",
     "IncidentReportNotFound",
     "IncidentReportNotReady",
+    "IncidentReportSourceInvalid",
     "IncidentReportTimelineEntry",
     "IncidentReportTooLarge",
     "StoredIncidentReport",

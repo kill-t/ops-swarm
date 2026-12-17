@@ -3,13 +3,16 @@
 import json
 
 from opsswarm.investigation.context.evidence_contracts import ContextEvidenceDetail
+from opsswarm.investigation.context.evidence_pages import parse_evidence_result
 from opsswarm.investigation.loop.contracts import (
     AssistantMessage,
     CallResult,
     LoopModelResult,
+    PagedReadEvidenceArguments,
     ReadEvidenceArguments,
     ToolMessage,
 )
+from opsswarm.investigation.loop.correction import MALFORMED_SPECIALIST_REPORT, CorrectionReason
 from opsswarm.investigation.models import SpecialistReport
 from opsswarm.investigation.runbooks.contracts import ReadRunbookArguments
 from opsswarm.investigation.tasks.errors import TaskFactConflict
@@ -37,17 +40,27 @@ def validate_model_result(
     history: tuple[AssistantMessage | ToolMessage, ...],
     *,
     allow_runbook: bool = False,
+    allow_paging: bool = False,
+    correction: CorrectionReason | None = None,
 ) -> None:
     assistant = result.messages[0]
     if not isinstance(assistant, AssistantMessage) or len(assistant.tool_calls) != 1:
         raise conflict("专业模型必须返回一个受支持的工具请求")
     call = assistant.tool_calls[0]
+    if correction == MALFORMED_SPECIALIST_REPORT and call.name != "SpecialistReport":
+        raise conflict("报告纠正只允许重新提交报告")
     if any(
         isinstance(m, AssistantMessage) and any(c.id == call.id for c in m.tool_calls)
         for m in history
     ):
         raise conflict("同一尝试不能复用工具调用 ID")
-    if call.name == "read_evidence":
+    if call.name == "read_evidence_page":
+        if not allow_paging:
+            raise conflict("当前任务没有证据分页权限")
+        PagedReadEvidenceArguments.model_validate(call.args)
+        if len(result.messages) != 1:
+            raise conflict("业务工具响应必须由独立读取调用保存")
+    elif call.name == "read_evidence":
         ReadEvidenceArguments.model_validate(call.args)
         if len(result.messages) != 1:
             raise conflict("业务工具响应必须由独立读取调用保存")
@@ -59,11 +72,18 @@ def validate_model_result(
             raise conflict("业务工具响应必须由独立读取调用保存")
     elif call.name == "SpecialistReport":
         report = SpecialistReport.model_validate(call.args)
-        read_ids = {
-            ContextEvidenceDetail.model_validate_json(m.content).evidence.evidence_id
-            for m in history
-            if isinstance(m, ToolMessage) and m.name == "read_evidence"
-        }
+        read_ids = set()
+        for message in history:
+            if not isinstance(message, ToolMessage):
+                continue
+            if message.name == "read_evidence":
+                read_ids.add(
+                    ContextEvidenceDetail.model_validate_json(message.content).evidence.evidence_id
+                )
+            elif message.name == "read_evidence_page":
+                if not allow_paging:
+                    raise conflict("旧运行不能消费分页交互")
+                read_ids.add(parse_evidence_result(message.content).evidence.evidence_id)
         if report.specialist != role or set(report.evidence_ids) - read_ids:
             raise conflict("报告只能引用当前专业尝试成功读取的证据")
         if len(result.messages) != 2:

@@ -77,11 +77,6 @@ class ReflowDecisionView(HumanWaitModel):
     availability: ReflowDecisionAvailability
 
 
-class ReflowDecisionSubmissionResult(HumanWaitModel):
-    applied: bool
-    decision: ReflowDecisionView
-
-
 class ReflowDecisionAuditRecord(HumanWaitModel):
     cursor: int
     authorization_id: UUID

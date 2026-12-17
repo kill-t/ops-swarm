@@ -1,5 +1,11 @@
 export type InvestigationMode = "single_agent" | "multi_agent";
 export type InvestigationDataSourceMode = "frozen" | "live";
+export interface TaskEvidenceReference {
+  round: number;
+  role: "log" | "metric" | "change";
+  evidenceId: string;
+}
+
 export type InvestigationRunStatus = "queued" | "running" | "await_human" | "await_candidate" | "settled" | "cancelled" | "succeeded" | "failed";
 export type HypothesisStatus = "supported" | "contested" | "insufficient_evidence";
 export type RootCause =

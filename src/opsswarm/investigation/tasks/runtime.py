@@ -9,6 +9,7 @@ from uuid import UUID
 
 from opsswarm.investigation.budget.contracts import CallOperation
 from opsswarm.investigation.budget.runtime import BudgetedCallRunner
+from opsswarm.investigation.failure_classification import classify_failure
 from opsswarm.investigation.models import (
     EvidenceKind,
     EvidenceObservation,
@@ -181,14 +182,17 @@ class _PersistentTaskRuntime:
                 else nullcontext()
             ):
                 result = await operation()
-        except Exception:
+        except Exception as error:
+            decision = classify_failure(error)
+            if decision.propagate:
+                raise
             await self._store.finish_attempt(
                 self.run_id,
                 task.id,
                 started.attempt.id,
                 lease_token=self._lease_token,
                 outcome=TaskOutcome(
-                    status="failed", error_code="specialist_operation_failed", retryable=True
+                    status="failed", error_code=decision.error_code, retryable=decision.retryable
                 ),
             )
             raise

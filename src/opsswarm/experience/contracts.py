@@ -21,7 +21,11 @@ from opsswarm.investigation.models import (
 from opsswarm.investigation.persistence.records import StoredHypothesis
 from opsswarm.planning import ActionPlanStatus, action_plan_content_hash
 from opsswarm.planning.persistence.records import StoredActionPlan
-from opsswarm.reports.models import StoredIncidentReport
+from opsswarm.reports.models import (
+    IncidentReportContent,
+    LiveIncidentReportContent,
+    StoredIncidentReport,
+)
 from opsswarm.verification import VerificationStatus
 from opsswarm.verification.persistence.records import StoredVerificationRun
 from opsswarm.workroom.models import WorkroomInvestigationSummary
@@ -138,7 +142,8 @@ class ExperienceSource(ExperienceModel):
         execution = self.execution
         verification = self.verification
         if (
-            self.report_id != report.id
+            not isinstance(report.content, IncidentReportContent)
+            or self.report_id != report.id
             or self.report_content_hash != report.content_hash
             or canonical_hash(report.content) != report.content_hash
             or self.incident_id != report.incident_id
@@ -250,6 +255,44 @@ class ExperienceSource(ExperienceModel):
         if len(canonical_bytes(self)) > MAX_SOURCE_BYTES:
             raise ExperienceError("source_too_large", "经验来源超过大小上限")
         return self
+
+
+class LiveExperienceSource(ExperienceModel):
+    """只冻结已按原处置事实重建的现场复盘。"""
+
+    source_schema_version: Literal["experience-source-v2"] = "experience-source-v2"
+    report_id: UUID
+    report_content_hash: Hash
+    incident_id: UUID
+    service_name: str = Field(min_length=1, max_length=100)
+    data_source_mode: Literal[InvestigationDataSourceMode.LIVE] = InvestigationDataSourceMode.LIVE
+    environment: Literal["local_fault_lab"] = "local_fault_lab"
+    report: StoredIncidentReport
+
+    @model_validator(mode="after")
+    def validate_closure(self) -> Self:
+        report = self.report
+        content = report.content
+        if (
+            not isinstance(content, LiveIncidentReportContent)
+            or self.report_id != report.id
+            or self.incident_id != report.incident_id
+            or self.service_name != content.incident.service_name
+            or self.report_content_hash != report.content_hash
+            or canonical_hash(content) != report.content_hash
+        ):
+            raise ValueError("现场经验来源与精确复盘不一致")
+        if (
+            len(content.candidate_disposition.evidence) > 20
+            or len(canonical_bytes(self)) > MAX_SOURCE_BYTES
+        ):
+            raise ExperienceError("source_too_large", "现场经验来源证据或内容超过上限")
+        return self
+
+
+type ExperienceSourceValue = Annotated[
+    ExperienceSource | LiveExperienceSource, Field(discriminator="source_schema_version")
+]
 
 
 class ExperienceEvidenceReference(ExperienceModel):

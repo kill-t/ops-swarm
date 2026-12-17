@@ -28,6 +28,7 @@ from opsswarm.investigation.errors import (
     UnsupportedInvestigationTarget,
 )
 from opsswarm.investigation.models import EvidenceKind, EvidenceObservation
+from opsswarm.investigation.response_body import read_evidence_body
 from opsswarm.observation_window import ObservationWindow
 
 DEFAULT_LOKI_BASE_URL = "http://127.0.0.1:13100"
@@ -39,6 +40,8 @@ LOKI_LOG_QUERY = (
 )
 MAX_LOG_ENTRIES = 100
 MAX_LOG_LINE_BYTES = 2 * 1024
+# 覆盖最多百条合法日志嵌入 JSON 后的转义开销，并给标签和统计保留余量。
+MAX_LOKI_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_TIMESTAMP_DIFFERENCE_SECONDS = 1.0
 MAX_FUTURE_CLOCK_SKEW_SECONDS = 5.0
 
@@ -272,13 +275,27 @@ class LokiOnlyInvestigationDataSource:
 
     def _get(self, *, params: dict[str, str | int]) -> object:
         try:
-            with httpx2.Client(
-                base_url=self._settings.loki_base_url,
-                timeout=self._settings.request_timeout_seconds,
-                transport=self._transport,
-                trust_env=False,
-            ) as client:
-                response = client.get("/loki/api/v1/query_range", params=params)
+            with (
+                httpx2.Client(
+                    base_url=self._settings.loki_base_url,
+                    timeout=self._settings.request_timeout_seconds,
+                    transport=self._transport,
+                    trust_env=False,
+                ) as client,
+                client.stream("GET", "/loki/api/v1/query_range", params=params) as response,
+            ):
+                if not 200 <= response.status_code < 300:
+                    raise InvestigationDataSourceFailure(
+                        error_code="loki_unexpected_status",
+                        message="Loki 调查查询返回了非预期状态",
+                        http_status=response.status_code,
+                    )
+                payload = read_evidence_body(
+                    response,
+                    limit=MAX_LOKI_RESPONSE_BYTES,
+                    source_code="loki",
+                    source_label="Loki 调查",
+                )
         except httpx2.TimeoutException as error:
             raise InvestigationDataSourceFailure(
                 error_code="loki_query_timeout",
@@ -289,14 +306,8 @@ class LokiOnlyInvestigationDataSource:
                 error_code="loki_query_unavailable",
                 message="Loki 调查查询不可用",
             ) from error
-        if not 200 <= response.status_code < 300:
-            raise InvestigationDataSourceFailure(
-                error_code="loki_unexpected_status",
-                message="Loki 调查查询返回了非预期状态",
-                http_status=response.status_code,
-            )
         try:
-            return response.json()
+            return json.loads(payload)
         except ValueError as error:
             raise InvestigationDataSourceFailure(
                 error_code="loki_invalid_response",

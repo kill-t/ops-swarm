@@ -11,7 +11,7 @@ from opsswarm.investigation.models import EvidenceKind, InvestigationRequest
 from opsswarm.investigation.tasks.contracts import RoundAssignment, TaskAssignment
 from opsswarm.investigation.tasks.errors import TaskFactConflict
 
-_MAX_LOOKBACK_SECONDS = {
+ROLE_MAX_LOOKBACK_SECONDS = {
     EvidenceKind.LOG: 15 * 60,
     EvidenceKind.METRIC: 15 * 60,
     EvidenceKind.CHANGE: 6 * 60 * 60,
@@ -63,7 +63,7 @@ def compile_coordination_plan(
             raise TaskFactConflict(
                 "coordination_task_key_invalid", "首版任务键必须与授权专业角色一致"
             )
-        if task.lookback_seconds > _MAX_LOOKBACK_SECONDS[task.role]:
+        if task.lookback_seconds > ROLE_MAX_LOOKBACK_SECONDS[task.role]:
             raise TaskFactConflict(
                 "coordination_window_invalid", "协调提案超过该专业允许的回看窗口"
             )

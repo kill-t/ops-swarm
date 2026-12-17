@@ -1,6 +1,5 @@
 """v3 协调综合的开放假设与调用来源契约。"""
 
-from dataclasses import dataclass
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
@@ -101,10 +100,3 @@ class OpenHypothesisRecord(TaskModel):
         ):
             raise ValueError("开放假设记录的版本、状态或散列不一致")
         return self
-
-
-@dataclass(frozen=True, slots=True)
-class SynthesisProposalCall:
-    call_id: UUID
-    proposal: OpenHypothesisProposal
-    reused: bool

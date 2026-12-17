@@ -1,9 +1,10 @@
 """准备命令、完整来源、输入工件与独立任务读取契约。"""
 
-from typing import Literal
+import json
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, PrivateAttr, model_validator
 
 from opsswarm.investigation.budget.contracts import CallBudgetPolicy, CallBudgetSnapshot
 from opsswarm.investigation.budget.model_contracts import (
@@ -12,6 +13,9 @@ from opsswarm.investigation.budget.model_contracts import (
     ModelInput,
 )
 from opsswarm.investigation.context.contracts import ContextManifest
+from opsswarm.investigation.context.deployment_evidence_view import restore_deployment_evidence
+from opsswarm.investigation.context.review_facts_source import restore_saved_review_material
+from opsswarm.investigation.dynamic_live_source import POLICY_VERSION as LIVE_EVIDENCE_POLICY
 from opsswarm.investigation.handoff.contracts import TerminalHandoffRecord
 from opsswarm.investigation.human_wait.contracts import (
     Hash,
@@ -19,8 +23,10 @@ from opsswarm.investigation.human_wait.contracts import (
     HumanWaitState,
     WaitCommandBase,
 )
+from opsswarm.investigation.models import EvidenceObservation
 from opsswarm.investigation.review.contracts import HypothesisReviewRecord
 from opsswarm.investigation.review_routing.contracts import ReviewRoutingRecord
+from opsswarm.investigation.working_summary.contracts import WorkingSummaryRecord
 
 POLICY_VERSION = "human-input-preparation-v1"
 PROMPT_VERSION = "human-input-review-preparation-v1"
@@ -41,6 +47,42 @@ class PreparationSource(HumanWaitModel):
     call_budget: CallBudgetPolicy
     model_budget: ModelBudgetPolicy
     started_at: AwareDatetime
+    _review_evidence: tuple[EvidenceObservation, ...] | None = PrivateAttr(default=None)
+    _review_summaries: tuple[WorkingSummaryRecord, ...] | None = PrivateAttr(default=None)
+
+    def with_review_evidence(
+        self,
+        evidence: tuple[EvidenceObservation, ...],
+        summaries: tuple[WorkingSummaryRecord, ...] | None = None,
+    ) -> "PreparationSource":
+        """把已按清单校验的证据交给本次组装，冻结来源仍只记录原请求。"""
+        resolved = self.model_copy()
+        resolved._review_evidence = evidence
+        resolved._review_summaries = summaries
+        return resolved
+
+    def original_investigation(self) -> dict[str, Any]:
+        messages = [
+            message.content for message in self.prior_input.messages if message.role == "user"
+        ]
+        if len(messages) != 1:
+            raise PreparationError(
+                "human_preparation_source_conflict", "原审查必须只有一份规范调查材料"
+            )
+        decoded = json.loads(messages[0])
+        if not isinstance(decoded, dict):
+            raise PreparationError("human_preparation_source_conflict", "原审查材料必须为对象")
+        material: dict[str, Any] = decoded
+        if self.prior_manifest.evidence_policy_version == LIVE_EVIDENCE_POLICY:
+            if self._review_evidence is None:
+                raise PreparationError(
+                    "human_preparation_integrity_violation", "现场重评缺少从原快照读回的证据"
+                )
+            evidence = [item.model_dump(mode="json") for item in self._review_evidence]
+            material = restore_saved_review_material(material, self._review_summaries)
+            restore_deployment_evidence(material, evidence)
+            material["evidence"] = evidence
+        return material
 
     @model_validator(mode="after")
     def validate_scope(self) -> "PreparationSource":

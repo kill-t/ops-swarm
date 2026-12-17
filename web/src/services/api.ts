@@ -1,16 +1,5 @@
 import type { CloseIncidentInput, Incident, IncidentPage } from "../types/incidents";
-import type {
-  ApprovalDecision,
-  ApprovalDecisionInput,
-  ApprovalDecisionResponse,
-  PendingApprovalPage,
-} from "../types/approvals";
 import type { EvaluationRun, EvaluationRunPage } from "../types/evaluations";
-import type {
-  ExecuteOperationInput,
-  ExecuteOperationResponse,
-  ExecutionCandidatePage,
-} from "../types/executions";
 import type { EvidenceBoardSnapshot } from "../types/evidence-board";
 import type { InvestigationAttemptList } from "../types/investigation-attempts";
 import type {
@@ -29,13 +18,6 @@ import type {
 } from "../types/report-action-items";
 import type { IncidentWorkroomSnapshot } from "../types/workroom";
 import { operatorAuthorization } from "./operator-session";
-import type {
-  CreateVerificationRunInput,
-  CreateVerificationRunResponse,
-  VerificationCandidatePage,
-  VerificationRun,
-  VerificationWorkItem,
-} from "../types/verifications";
 
 interface ApiErrorBody {
   error_code?: string;
@@ -98,12 +80,20 @@ export async function requestJson<T>(path: string, options: JsonRequestOptions =
   return (await response.json()) as T;
 }
 
-export function listIncidents(signal?: AbortSignal): Promise<IncidentPage> {
-  return requestJson<IncidentPage>("/api/v1/incidents?limit=100", { signal });
+export function listIncidents(signal?: AbortSignal, before?: number): Promise<IncidentPage> {
+  const cursor = before === undefined ? "" : `&before_display_number=${before}`;
+  return requestJson<IncidentPage>(`/api/v1/incidents?limit=100${cursor}`, { signal });
 }
 
 export function getIncident(incidentId: string, signal?: AbortSignal): Promise<Incident> {
   return requestJson<Incident>(`/api/v1/incidents/${encodeURIComponent(incidentId)}`, { signal });
+}
+
+export function startInvestigation(incidentId: string, version: number, reason: string) {
+  return requestJson<{ incident: Incident }>(
+    `/api/v1/incidents/${encodeURIComponent(incidentId)}/actions/start-investigation`,
+    { method: "POST", body: { expected_version: version, reason, model_budget: "deployment" } },
+  );
 }
 
 export function closeIncident(
@@ -227,76 +217,6 @@ export function listEvaluationRuns(
 export function getEvaluationRun(runId: string, signal?: AbortSignal): Promise<EvaluationRun> {
   return requestJson<EvaluationRun>(
     `/api/v1/evaluation-runs/${encodeURIComponent(runId)}`,
-    { signal },
-  );
-}
-
-export function listPendingApprovals(signal?: AbortSignal): Promise<PendingApprovalPage> {
-  return requestJson<PendingApprovalPage>("/api/v1/approval-requests?limit=50", { signal });
-}
-
-export function decideApprovalRequest(
-  requestId: string,
-  decision: ApprovalDecision,
-  input: ApprovalDecisionInput,
-  signal?: AbortSignal,
-): Promise<ApprovalDecisionResponse> {
-  return requestJson<ApprovalDecisionResponse>(
-    `/api/v1/approval-requests/${encodeURIComponent(requestId)}/actions/${decision}`,
-    { method: "POST", body: input, signal },
-  );
-}
-
-export function listExecutionCandidates(signal?: AbortSignal): Promise<ExecutionCandidatePage> {
-  return requestJson<ExecutionCandidatePage>("/api/v1/execution-candidates?limit=50", { signal });
-}
-
-export function executeActionStep(
-  stepId: string,
-  input: ExecuteOperationInput,
-  signal?: AbortSignal,
-): Promise<ExecuteOperationResponse> {
-  return requestJson<ExecuteOperationResponse>(
-    `/api/v1/action-steps/${encodeURIComponent(stepId)}/executions`,
-    { method: "POST", body: input, signal },
-  );
-}
-
-export function listVerificationCandidates(
-  signal?: AbortSignal,
-): Promise<VerificationCandidatePage> {
-  return requestJson<VerificationCandidatePage>("/api/v1/verification-candidates?limit=50", {
-    signal,
-  });
-}
-
-export function createVerificationRun(
-  executionId: string,
-  input: CreateVerificationRunInput,
-  signal?: AbortSignal,
-): Promise<CreateVerificationRunResponse> {
-  return requestJson<CreateVerificationRunResponse>(
-    `/api/v1/operation-executions/${encodeURIComponent(executionId)}/verification-runs`,
-    { method: "POST", body: input, signal },
-  );
-}
-
-export function getVerificationRun(
-  runId: string,
-  signal?: AbortSignal,
-): Promise<VerificationRun> {
-  return requestJson<VerificationRun>(
-    `/api/v1/verification-runs/${encodeURIComponent(runId)}`,
-    { signal },
-  );
-}
-
-export function getVerificationWorkItem(
-  runId: string,
-  signal?: AbortSignal,
-): Promise<VerificationWorkItem> {
-  return requestJson<VerificationWorkItem>(
-    `/api/v1/verification-runs/${encodeURIComponent(runId)}/work-item`,
     { signal },
   );
 }

@@ -1,18 +1,12 @@
-"""回流决定的精确内容、动作时限及独立阶段投影。"""
+"""重建历史回流审批决定及其当前适用性。"""
 
 from datetime import datetime
 
-from opsswarm.approval.decision.contracts import DecisionError
 from opsswarm.approval.decision.policy import target as target
-from opsswarm.approval.decision.policy import validate_timing as candidate_timing
-from opsswarm.approval.reinvestigation_candidate.contracts import (
-    ReflowRequestRecord,
-    RequestAvailability,
-)
+from opsswarm.approval.reinvestigation_candidate.contracts import ReflowRequestRecord
 from opsswarm.approval.reinvestigation_decision.contracts import (
     ReflowDecisionAction,
     ReflowDecisionAvailability,
-    ReflowDecisionCommand,
     ReflowDecisionContent,
     ReflowDecisionError,
     ReflowDecisionRecord,
@@ -41,43 +35,6 @@ def build_content(
         outcome=target(action)[0],
         plan=plan.content,
     )
-
-
-def validate_timing(action: ReflowDecisionAction, *, expires_at: datetime, now: datetime) -> None:
-    try:
-        candidate_timing(action, expires_at=expires_at, now=now)
-    except DecisionError as error:
-        raise ReflowDecisionError(
-            error.code.replace("candidate_decision_", "reflow_decision_"), str(error)
-        ) from error
-
-
-def validate_transition(
-    command: ReflowDecisionCommand,
-    request: ReflowRequestRecord,
-    *,
-    availability: RequestAvailability,
-    incident_status: str | None,
-    incident_version: int | None,
-    now: datetime,
-) -> None:
-    if command.request_id != request.id:
-        raise ReflowDecisionError("reflow_decision_request_mismatch", "命令不匹配审批请求")
-    if command.plan_content_sha256 != request.plan_content_sha256:
-        raise ReflowDecisionError("reflow_decision_plan_mismatch", "命令不匹配完整原草案内容")
-    if (
-        incident_status != "awaiting_approval"
-        or incident_version != request.incident_version
-        or command.expected_incident_version != request.incident_version
-    ):
-        raise ReflowDecisionError(
-            "reflow_decision_incident_version_conflict", "事故阶段或版本已变化"
-        )
-    validate_timing(command.action, expires_at=request.expires_at, now=now)
-    if command.action == "approve" and availability != "current":
-        raise ReflowDecisionError("reflow_decision_source_stale", "原审批依据已失效，不能批准")
-    if command.action == "reject" and availability not in {"current", "stale"}:
-        raise ReflowDecisionError("reflow_decision_source_stale", "原请求不处于可拒绝阶段")
 
 
 def decision_availability(

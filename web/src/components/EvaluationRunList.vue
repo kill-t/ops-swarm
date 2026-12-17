@@ -1,13 +1,24 @@
 <script setup lang="ts">
 import type { EvaluationRunSummary } from "../types/evaluations";
 
-defineProps<{
+import { computed, ref } from "vue";
+import ConsoleIcon from "./ConsoleIcon.vue";
+
+const query = ref("");
+const props = defineProps<{
   runs: EvaluationRunSummary[];
   selectedRunId: string | null;
   loading: boolean;
   error: string | null;
   hasMore: boolean;
 }>();
+
+const matches = computed(() => {
+  const text = query.value.trim().toLowerCase();
+  return props.runs.filter(run => [
+    "RUN-" + String(run.sequence).padStart(4, "0"), run.dataset_key, run.experiment.experiment_key,
+  ].some(value => value.toLowerCase().includes(text)));
+});
 
 const emit = defineEmits<{
   select: [runId: string];
@@ -42,14 +53,19 @@ function formatPercent(value: number): string {
       </button>
     </div>
 
+    <label class="search-box">
+      <ConsoleIcon name="search" />
+      <input v-model="query" type="search" aria-label="搜索已加载评测" placeholder="搜索运行编号、数据集或实验" />
+    </label>
     <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
     <p v-else-if="!loading && runs.length === 0" class="empty-state">
       尚无持久化评测。请先运行离线评测命令。
     </p>
 
+    <p v-else-if="!loading && !matches.length" class="empty-state">已加载评测中没有匹配项。</p>
     <div class="evaluation-run-list" aria-live="polite">
       <button
-        v-for="run in runs"
+        v-for="run in matches"
         :key="run.id"
         type="button"
         class="evaluation-run-card"

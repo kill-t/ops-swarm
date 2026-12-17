@@ -57,7 +57,7 @@ class QueryServiceLogsRequest(_StrictContract):
 class QueryServiceLogsError(_StrictContract):
     code: Literal["invalid_window", "telemetry_source_unavailable", "internal_error"]
     message: str = Field(min_length=1, max_length=200)
-    retryable: bool
+    retryable: bool = Field(strict=True)
 
 
 class QueryServiceLogsSuccess(_StrictContract):

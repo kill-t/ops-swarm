@@ -1,6 +1,5 @@
 """处置计划持久化读取模型。"""
 
-from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
@@ -64,11 +63,3 @@ class StoredActionPlan(StrictPlanningModel):
                 for step in self.steps
             ),
         )
-
-
-@dataclass(frozen=True, slots=True)
-class ActionPlanCreation:
-    """区分首次生成和幂等重复请求。"""
-
-    plan: StoredActionPlan
-    created: bool

@@ -51,6 +51,22 @@ async def settle_round(session: AsyncSession, round_id: UUID, now: datetime) -> 
     )
 
 
+async def has_terminal_task_failure(session: AsyncSession, run_id: UUID) -> bool:
+    """父任务锁内核对已持久终态，不能只相信并行框架首先抛出的异常。"""
+
+    return (
+        await session.scalar(
+            select(AgentTaskRow.id)
+            .where(
+                AgentTaskRow.investigation_run_id == run_id,
+                AgentTaskRow.status == "failed",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 async def interrupt_tasks(
     session: AsyncSession,
     run_id: UUID,

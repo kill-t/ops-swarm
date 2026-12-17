@@ -27,7 +27,7 @@ class IncidentReportRow(Base):
     __table_args__ = (
         UniqueConstraint("incident_id", name="uq_incident_reports_incident"),
         CheckConstraint(
-            "schema_version = 'incident-report.v1'",
+            "schema_version IN ('incident-report.v1', 'incident-report.v2')",
             name="ck_incident_reports_schema_version",
         ),
         CheckConstraint("incident_version >= 1", name="ck_incident_reports_version_positive"),

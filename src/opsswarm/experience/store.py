@@ -16,7 +16,7 @@ from opsswarm.experience.contracts import (
     GENERATION_POLICY_VERSION,
     ExperienceDraft,
     ExperienceError,
-    ExperienceSource,
+    ExperienceSourceValue,
     canonical_hash,
 )
 from opsswarm.experience.projection import project_source
@@ -224,7 +224,7 @@ class ExperienceStore:
                 return ExperienceClaim(row.id, attempt_id, token, expires_at)
         return None
 
-    async def get_claim_source(self, claim: ExperienceClaim) -> ExperienceSource:
+    async def get_claim_source(self, claim: ExperienceClaim) -> ExperienceSourceValue:
         async with self._factory() as session, session.begin():
             row, _ = await _active(session, claim, self._now())
             source = await _revalidate_source(session, row)
@@ -335,7 +335,7 @@ async def _active(
     return row, attempt
 
 
-async def _revalidate_source(session: AsyncSession, row: ExperienceJobRow) -> ExperienceSource:
+async def _revalidate_source(session: AsyncSession, row: ExperienceJobRow) -> ExperienceSourceValue:
     source = validated_source(row)
     current = await load_source(session, row.report_id)
     if canonical_hash(current) != row.source_hash:

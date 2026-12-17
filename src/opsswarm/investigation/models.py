@@ -3,7 +3,7 @@
 import json
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
@@ -146,12 +146,15 @@ class EvidenceObservation(StrictModel):
 
 
 class InvestigationRequest(StrictModel):
-    """启动一次单 Agent 调查所需的最小事故上下文。"""
+    """调查运行所需的最小事故上下文。"""
 
     incident_id: UUID
     service_name: str = Field(min_length=1, max_length=100)
     title: str = Field(min_length=1, max_length=200)
     started_at: datetime
+    title_view_version: Literal["alert-title-view-v1"] | None = Field(
+        default=None, exclude_if=lambda version: version is None
+    )
 
     @field_validator("started_at")
     @classmethod

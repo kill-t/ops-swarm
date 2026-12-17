@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
 
+import { operatorFormActor, operatorFormMode } from "../services/operator-session";
 import type {
   CreateReportActionItemInput,
   ReportActionItem,
@@ -24,7 +25,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   refresh: [];
   create: [input: CreateReportActionItemInput];
-  complete: [itemId: string, actorId: string, completionNote: string];
+  complete: [itemId: string, actorId: string | undefined, completionNote: string];
 }>();
 
 const title = ref("");
@@ -35,6 +36,8 @@ const actorId = ref("engineer-001");
 const formError = ref<string | null>(null);
 const submittedKey = ref<string | null>(null);
 const completionDrafts = reactive<Record<string, CompletionDraft>>({});
+const mode = computed(() => operatorFormMode("manage_report"));
+const creationActor = computed(() => operatorFormActor("manage_report", actorId.value));
 
 function createIdempotencyKey(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") {
@@ -51,7 +54,7 @@ const canCreate = computed(
     title.value.trim().length > 0 &&
     description.value.trim().length > 0 &&
     ownerId.value.trim().length > 0 &&
-    actorId.value.trim().length > 0 &&
+    creationActor.value !== null &&
     Number.isFinite(Date.parse(dueAt.value)),
 );
 
@@ -117,7 +120,7 @@ function isOverdue(item: ReportActionItem): boolean {
 
 function submitCreation(): void {
   if (!canCreate.value) {
-    formError.value = "请完整填写标题、说明、负责人、截止时间和操作者。";
+    formError.value = "请完整填写表单。";
     return;
   }
   const parsedDueAt = new Date(dueAt.value);
@@ -132,7 +135,7 @@ function submitCreation(): void {
     description: description.value.trim(),
     owner_id: ownerId.value.trim(),
     due_at: parsedDueAt.toISOString(),
-    actor_id: actorId.value.trim(),
+    ...creationActor.value,
   });
 }
 
@@ -140,7 +143,7 @@ function canComplete(itemId: string): boolean {
   const draft = completionDrafts[itemId];
   return (
     draft !== undefined &&
-    draft.actorId.trim().length > 0 &&
+    operatorFormActor("manage_report", draft.actorId) !== null &&
     draft.note.trim().length > 0 &&
     !props.loading &&
     !props.mutationLoading
@@ -150,7 +153,8 @@ function canComplete(itemId: string): boolean {
 function submitCompletion(item: ReportActionItem): void {
   const draft = completionDrafts[item.id];
   if (draft === undefined || !canComplete(item.id)) return;
-  emit("complete", item.id, draft.actorId.trim(), draft.note.trim());
+  const actor = operatorFormActor("manage_report", draft.actorId);
+  emit("complete", item.id, actor?.actor_id, draft.note.trim());
 }
 </script>
 
@@ -181,7 +185,7 @@ function submitCompletion(item: ReportActionItem): void {
     <p v-if="message" class="follow-up-success" role="status">{{ message }}</p>
     <p v-if="error" class="follow-up-error" role="alert">{{ error }}</p>
 
-    <form class="follow-up-create-form" @submit.prevent="submitCreation">
+    <form v-if="mode !== 'readonly'" class="follow-up-create-form" @submit.prevent="submitCreation">
       <div class="follow-up-form-heading">
         <strong>登记改进工作</strong>
         <span>网络失败后内容不变时，表单会复用同一个幂等键。</span>
@@ -207,7 +211,7 @@ function submitCompletion(item: ReportActionItem): void {
         截止时间
         <input v-model="dueAt" name="action-due-at" type="datetime-local" />
       </label>
-      <label>
+      <label v-if="mode === 'legacy'">
         创建操作者
         <input v-model="actorId" name="action-actor" maxlength="100" autocomplete="off" />
       </label>
@@ -261,8 +265,8 @@ function submitCompletion(item: ReportActionItem): void {
           <strong>{{ item.completion_note }}</strong>
           <span>{{ item.completed_by_id }} · {{ formatTime(item.completed_at ?? item.created_at) }}</span>
         </div>
-        <form v-else class="follow-up-completion-form" @submit.prevent="submitCompletion(item)">
-          <label>
+        <form v-else-if="mode !== 'readonly' && completionDrafts[item.id]" class="follow-up-completion-form" @submit.prevent="submitCompletion(item)">
+          <label v-if="mode === 'legacy'">
             完成操作者
             <input
               v-model="completionDrafts[item.id].actorId"

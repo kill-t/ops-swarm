@@ -5,6 +5,7 @@ from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from opsswarm.investigation.context.hashing import content_hash
 from opsswarm.investigation.models import EvidenceKind
@@ -16,6 +17,7 @@ EvidenceId = Annotated[
 ]
 EvidenceIds = Annotated[tuple[EvidenceId, ...], Field(max_length=100)]
 ReviewItems = Annotated[tuple[str, ...], Field(max_length=20)]
+FOLLOW_UP_SCOPE_POLICY = "follow-up-scope-v1"
 SuggestedDirection = Literal["evaluate_for_routing", "follow_up", "human_review"]
 
 
@@ -25,6 +27,26 @@ class FollowUpSuggestion(TaskModel):
     role: EvidenceKind
     question: str = Field(min_length=1, max_length=500)
     rationale: str = Field(min_length=1, max_length=500)
+
+
+class FollowUpTarget(TaskModel):
+    """把补查问题拆为单一服务、来源信号及相对现场截止的窗口。"""
+
+    service_name: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,79}$")
+    kind: EvidenceKind
+    signal: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,79}$")
+    question: str = Field(min_length=1, max_length=120)
+    lookback_seconds: int = Field(ge=1, le=2678400, strict=True)
+    end_offset_seconds: int = Field(default=0, ge=0, le=2678400, strict=True)
+
+
+class ScopedFollowUpSuggestion(FollowUpSuggestion):
+    targets: tuple[FollowUpTarget, ...] = Field(min_length=1, max_length=3)
+
+
+class FollowUpIntent(TaskModel):
+    role: EvidenceKind
+    targets: tuple[FollowUpTarget, ...] = Field(min_length=1, max_length=3)
 
 
 class HypothesisReviewContent(TaskModel):
@@ -63,7 +85,9 @@ class HypothesisReviewContent(TaskModel):
         if len({item.role for item in self.follow_up_suggestions}) != len(
             self.follow_up_suggestions
         ):
-            raise ValueError("同一专业角色最多提出一个补查建议")
+            raise PydanticCustomError(
+                "review_follow_up_roles_duplicated", "同一专业角色最多提出一个补查建议"
+            )
         if self.suggested_direction == "evaluate_for_routing":
             if not self.support_is_sufficient or not self.accepted_supporting_evidence_ids:
                 raise ValueError("建议进入确定性路由评估时必须确认存在充分支持证据")
@@ -71,7 +95,10 @@ class HypothesisReviewContent(TaskModel):
                 raise ValueError("建议进入确定性路由评估时不能同时提出补查")
         elif self.suggested_direction == "follow_up":
             if self.support_is_sufficient or not self.follow_up_suggestions:
-                raise ValueError("建议补查时必须认为支持不足并提出至少一个有限补查意图")
+                raise PydanticCustomError(
+                    "review_follow_up_contract_invalid",
+                    "建议补查时必须认为支持不足并提出至少一个有限补查意图",
+                )
         elif self.support_is_sufficient or self.follow_up_suggestions:
             raise ValueError("建议人工判断时不能宣称支持充分或同时提出补查")
         if not self.support_is_sufficient and not (
@@ -85,6 +112,12 @@ class HypothesisReviewProposal(HypothesisReviewContent):
     """模型提出的独立审查意见，不包含路由决定或执行授权。"""
 
     version: Literal["hypothesis-review-proposal-v1"] = "hypothesis-review-proposal-v1"
+
+
+class ScopedReviewProposal(HypothesisReviewProposal):
+    """现场独立审查逐项目说明补查意图。"""
+
+    follow_up_suggestions: tuple[ScopedFollowUpSuggestion, ...] = Field(default=(), max_length=3)
 
 
 class HypothesisReview(HypothesisReviewContent):
@@ -104,6 +137,29 @@ class ReviewModelResult(TaskModel):
     kind: Literal["model"] = "model"
     version: Literal["hypothesis-review-result-v1"] = "hypothesis-review-result-v1"
     proposal: HypothesisReviewProposal
+    follow_up_intents: tuple[FollowUpIntent, ...] | None = Field(
+        default=None, max_length=3, exclude_if=lambda value: value is None
+    )
+
+    @classmethod
+    def from_scoped(cls, value: ScopedReviewProposal) -> Self:
+        return cls(
+            proposal=HypothesisReviewProposal.model_validate(
+                value.model_dump(exclude={"follow_up_suggestions": {"__all__": {"targets"}}})
+            ),
+            follow_up_intents=tuple(
+                FollowUpIntent(role=item.role, targets=item.targets)
+                for item in value.follow_up_suggestions
+            ),
+        )
+
+    @model_validator(mode="after")
+    def validate_intents(self) -> Self:
+        if self.follow_up_intents is not None and tuple(
+            item.role for item in self.follow_up_intents
+        ) != tuple(item.role for item in self.proposal.follow_up_suggestions):
+            raise ValueError("结构化补查目标须与原补查建议逐项对应")
+        return self
 
 
 class HypothesisReviewRecord(TaskModel):

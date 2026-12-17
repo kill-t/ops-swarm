@@ -1,5 +1,6 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from "vue";
-import { getIncident, requestJson } from "../services/api";
+import { ApiRequestError, getIncident, requestJson } from "../services/api";
+import { releaseBasis } from "../services/approval-basis";
 import {
   dispatchCommand, loadCollaboration, type CollaborationPanel, type Command, type ReleasePreparation,
 } from "../services/collaboration";
@@ -110,7 +111,10 @@ export function useCollaborationPanel(scope: () => { id: string; version: number
         panel.value = {
           ...panel.value,
           pending: false,
-          facts: [...panel.value.facts, { title: "回滚准备有效期", value: prepared.record.expires_at }],
+          dispositionFacts: [...panel.value.dispositionFacts, {
+            title: "回滚准备", value: "当前依据",
+          }],
+          approvalBasis: [...(panel.value.approvalBasis ?? []), releaseBasis(prepared.record)],
           commands: [dispatchCommand(command.path, prepared.record)],
         };
       } else {
@@ -120,6 +124,10 @@ export function useCollaborationPanel(scope: () => { id: string; version: number
     } catch (cause) {
       if (!controller.signal.aborted) {
         notice.value = cause instanceof Error ? cause.message : "命令提交失败";
+        if (cause instanceof ApiRequestError && (cause.status === 409 || cause.status === 403)) {
+          // 状态或授权已变化，重新从服务端读取可执行操作及当前依据。
+          await refresh();
+        }
       }
       return false;
     } finally {

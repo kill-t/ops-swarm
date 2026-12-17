@@ -26,3 +26,11 @@ Thumbs.db
 
 # 运行产物
 *.log
+/artifacts/
+/output/
+/tmp/
+/.acl-recovery/
+
+# 默认将个人导出的文档保留在本地
+/*.docx
+/*.pdf

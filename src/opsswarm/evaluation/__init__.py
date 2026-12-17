@@ -1,4 +1,4 @@
-"""OpsSwarm 版本化调查评测集与公平对照。"""
+"""历史调查评测集与报告契约。"""
 
 from opsswarm.evaluation.dataset import (
     LATEST_MVP_INVESTIGATION_DATASET,
@@ -9,6 +9,7 @@ from opsswarm.evaluation.dataset import (
     SCORING_POLICY_VERSION_V2,
     get_mvp_investigation_dataset,
 )
+from opsswarm.evaluation.integrity import validate_benchmark_report_consistency
 from opsswarm.evaluation.models import (
     InvestigationAggregateDelta,
     InvestigationAggregateMetrics,
@@ -16,10 +17,6 @@ from opsswarm.evaluation.models import (
     InvestigationEvaluationDataset,
     InvestigationModeBenchmark,
     InvestigationScenarioBenchmark,
-)
-from opsswarm.evaluation.runner import (
-    run_investigation_benchmark,
-    validate_benchmark_report_consistency,
 )
 
 __all__ = [
@@ -36,6 +33,5 @@ __all__ = [
     "InvestigationModeBenchmark",
     "InvestigationScenarioBenchmark",
     "get_mvp_investigation_dataset",
-    "run_investigation_benchmark",
     "validate_benchmark_report_consistency",
 ]

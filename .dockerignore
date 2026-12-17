@@ -5,6 +5,10 @@ __pycache__
 .pytest_cache
 output
 tmp
+artifacts
+.acl-recovery
+/*.docx
+/*.pdf
 .ruff_cache
 .mypy_cache
 .coverage

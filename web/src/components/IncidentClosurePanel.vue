@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 
+import { operatorFormActor, operatorFormMode } from "../services/operator-session";
 import type { CloseIncidentAuditInput, Incident } from "../types/incidents";
 
 const props = defineProps<{
@@ -17,12 +18,14 @@ const emit = defineEmits<{
 const actorId = ref("engineer-001");
 const reason = ref("");
 const confirmed = ref(false);
+const mode = computed(() => operatorFormMode("manage_incident"));
+const actor = computed(() => operatorFormActor("manage_incident", actorId.value));
 
 const canClose = computed(
   () =>
     props.incident.status === "resolved" &&
     !props.loading &&
-    actorId.value.trim().length > 0 &&
+    actor.value !== null &&
     reason.value.trim().length > 0 &&
     confirmed.value,
 );
@@ -51,7 +54,7 @@ function formatTime(value: string | null): string {
 function submit(): void {
   if (!canClose.value) return;
   emit("close", {
-    actor_id: actorId.value.trim(),
+    ...actor.value,
     reason: reason.value.trim(),
   });
 }
@@ -82,6 +85,7 @@ function submit(): void {
       <p v-if="message" class="closure-success" role="status">{{ message }}</p>
     </template>
 
+    <p v-else-if="mode === 'readonly'" class="empty-state">等待有事故管理权限的操作者关闭。</p>
     <template v-else>
       <div class="closure-boundary">
         <strong>恢复不等于关闭</strong>
@@ -90,10 +94,10 @@ function submit(): void {
         </span>
       </div>
       <div class="approval-form-grid closure-form-grid">
-        <label>
+        <label v-if="mode === 'legacy'">
           操作者 ID
           <input v-model="actorId" maxlength="100" autocomplete="off" />
-          <small>当前没有登录认证，此字段仅作为本地审计声明。</small>
+          <small>兼容模式下，此字段用于本地审计。</small>
         </label>
         <label>
           关闭原因

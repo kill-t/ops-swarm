@@ -89,11 +89,6 @@ class ReflowPlanView(HumanWaitModel):
     availability: Literal["pending", "current", "stale"]
 
 
-class ReflowPlanSubmissionResult(HumanWaitModel):
-    applied: bool
-    plan: ReflowPlanView
-
-
 class ReflowPlanAuditRecord(HumanWaitModel):
     cursor: int
     authorization_id: UUID

@@ -1,13 +1,10 @@
 """确定性操作执行的状态与结果契约。"""
 
 import json
-from datetime import timedelta
 from enum import StrEnum
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
-
-EXECUTION_LEASE_DURATION = timedelta(seconds=15)
 
 
 class ExecutionStatus(StrEnum):

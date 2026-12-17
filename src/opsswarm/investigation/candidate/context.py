@@ -15,6 +15,7 @@ from opsswarm.investigation.candidate.contracts import (
 )
 from opsswarm.investigation.candidate.output import CandidateProposal
 from opsswarm.investigation.context.hashing import content_hash
+from opsswarm.investigation.context.review_facts_source import restore_saved_review_material
 
 CANDIDATE_PROMPT = """你是受限候选评估者，只依据完整材料提出单项白名单能力候选或 unsupported。
 original_investigation 是冻结调查材料；保留反证、失败查询、未解问题和材料版本。
@@ -46,8 +47,10 @@ def build_packet(source: CandidateSource) -> CandidatePacket:
     if len(original) != 1:
         raise CandidateError("candidate_source_conflict", "原输入必须只有一份完整规范调查材料")
     try:
-        original_material = json.loads(original[0])
-    except ValueError:
+        original_material = restore_saved_review_material(
+            json.loads(original[0]), source.review_working_summaries
+        )
+    except (KeyError, TypeError, ValueError):
         raise CandidateError("candidate_source_conflict", "原完整调查材料不是有效 JSON") from None
     payload = {
         "original_investigation": original_material,

@@ -11,11 +11,13 @@ import {
   getIncidentWorkroom,
   listIncidents,
   listInvestigationAttempts,
+  startInvestigation,
 } from "../services/api";
 import {
   connectIncidentEvents,
   type IncidentStreamConnection,
 } from "../services/incident-stream";
+import { operatorFormActor, operatorFormMode, operatorIdentity } from "../services/operator-session";
 import type { EvidenceBoardSnapshot } from "../types/evidence-board";
 import type {
   CloseIncidentAuditInput,
@@ -84,6 +86,9 @@ export const useIncidentStore = defineStore("incidents", () => {
   const evidenceBoard = ref<EvidenceBoardSnapshot | null>(null);
   const evidenceBoardLoading = ref(false);
   const evidenceBoardError = ref<string | null>(null);
+  const starting = ref(false);
+  const startError = ref<string | null>(null);
+  const startNotice = ref<string | null>(null);
   const closeLoading = ref(false);
   const closeError = ref<string | null>(null);
   const closeMessage = ref<string | null>(null);
@@ -182,18 +187,37 @@ export const useIncidentStore = defineStore("incidents", () => {
     }
   }
 
-  async function loadIncidents(): Promise<void> {
+  const nextBefore = ref<number | null>(null);
+  let listGeneration = 0;
+
+  function clearList(): void {
+    listGeneration++;
+    incidents.value = [];
+    nextBefore.value = null;
+    listError.value = null;
+    listLoading.value = false;
+  }
+
+  async function loadIncidents(append = false): Promise<void> {
+    if (append && (listLoading.value || nextBefore.value === null)) return;
+    const generation = ++listGeneration;
     listLoading.value = true;
     listError.value = null;
     try {
-      const currentById = new Map(incidents.value.map((incident) => [incident.id, incident]));
-      incidents.value = (await listIncidents()).items.map((incident) =>
-        preferNewerSnapshot(currentById.get(incident.id), incident),
-      );
+      const page = await listIncidents(undefined, append ? nextBefore.value ?? undefined : undefined);
+      if (generation !== listGeneration) return;
+      // 请求期间事件流可能已推进事故版本。
+      const current = new Map(incidents.value.map(item => [item.id, item]));
+      const merged = append ? current : new Map<string, Incident>();
+      for (const item of page.items) {
+        merged.set(item.id, preferNewerSnapshot(current.get(item.id), item));
+      }
+      incidents.value = [...merged.values()];
+      nextBefore.value = page.next_before_display_number;
     } catch (error) {
-      listError.value = errorMessage(error);
+      if (generation === listGeneration) listError.value = errorMessage(error);
     } finally {
-      listLoading.value = false;
+      if (generation === listGeneration) listLoading.value = false;
     }
   }
 
@@ -338,6 +362,9 @@ export const useIncidentStore = defineStore("incidents", () => {
     evidenceBoard.value = null;
     evidenceBoardLoading.value = false;
     evidenceBoardError.value = null;
+    starting.value = false;
+    startError.value = null;
+    startNotice.value = null;
     closeLoading.value = false;
     closeError.value = null;
     closeMessage.value = null;
@@ -385,11 +412,60 @@ export const useIncidentStore = defineStore("incidents", () => {
     }
   }
 
+  async function startSelected(reason: string): Promise<void> {
+    const incident = selectedIncident.value;
+    const principal = operatorIdentity.value;
+    if (starting.value || incident?.status !== "open" || incident.service_name !== "order-service" ||
+        !principal?.permissions.includes("manage_incident") || !reason.trim()) return;
+
+    const selection = selectionGeneration;
+    const current = () => selection === selectionGeneration && principal === operatorIdentity.value;
+    starting.value = true;
+    startError.value = null;
+
+    function applySnapshot(snapshot: Incident): void {
+      selectedIncident.value = preferNewerSnapshot(selectedIncident.value ?? undefined, snapshot);
+      incidents.value = incidents.value.map((item) =>
+        item.id === snapshot.id ? preferNewerSnapshot(item, snapshot) : item,
+      );
+    }
+
+    try {
+      const result = await startInvestigation(incident.id, incident.version, reason.trim());
+      if (!current()) return;
+      applySnapshot(result.incident);
+      startNotice.value = "调查已启动，可在协作处置中查看进度。";
+    } catch (error) {
+      if (!current()) return;
+      startError.value = errorMessage(error);
+      try {
+        // 响应可能丢失或已被另一位工程师启动。先读权威状态，再决定是否还能提交。
+        const latest = await getIncident(incident.id);
+        if (!current()) return;
+        applySnapshot(latest);
+      } catch {
+        // 保留原始错误，提交时的版本仍由服务端校验。
+      }
+    } finally {
+      if (current()) {
+        starting.value = false;
+        await refreshWorkroom(incident.id, selection);
+      }
+    }
+  }
+
   async function closeSelected(input: CloseIncidentAuditInput): Promise<boolean> {
     const incident = selectedIncident.value;
     if (incident === null || closeLoading.value) return false;
     if (incident.status !== "resolved") {
       closeError.value = "只有已经确认恢复的 Incident 可以关闭。";
+      return false;
+    }
+    const actor = operatorFormActor("manage_incident", input.actor_id);
+    if (actor === null) {
+      closeError.value = operatorFormMode("manage_incident") === "readonly"
+        ? "当前操作者没有事故管理权限。"
+        : "请填写关闭操作者。";
       return false;
     }
     const selection = selectionGeneration;
@@ -399,7 +475,7 @@ export const useIncidentStore = defineStore("incidents", () => {
     try {
       const closed = await closeIncident(incident.id, {
         expected_version: incident.version,
-        actor_id: input.actor_id.trim(),
+        ...actor,
         reason: input.reason.trim(),
       });
       if (selection !== selectionGeneration || selectedIncident.value?.id !== incident.id) {
@@ -437,16 +513,18 @@ export const useIncidentStore = defineStore("incidents", () => {
     }
   }
 
-  async function generateSelectedReport(actorId: string): Promise<boolean> {
+  async function generateSelectedReport(actorId?: string): Promise<boolean> {
     const incident = selectedIncident.value;
     if (incident === null || reportLoading.value) return false;
     if (incident.status !== "closed") {
       reportError.value = "只有已经关闭的 Incident 可以生成最终复盘报告。";
       return false;
     }
-    const normalizedActorId = actorId.trim();
-    if (normalizedActorId.length === 0) {
-      reportError.value = "请填写报告生成操作者。";
+    const actor = operatorFormActor("manage_report", actorId);
+    if (actor === null) {
+      reportError.value = operatorFormMode("manage_report") === "readonly"
+        ? "当前操作者没有报告管理权限。"
+        : "请填写报告生成操作者。";
       return false;
     }
 
@@ -458,7 +536,7 @@ export const useIncidentStore = defineStore("incidents", () => {
     try {
       const result = await createIncidentReport(incident.id, {
         expected_incident_version: incident.version,
-        actor_id: normalizedActorId,
+        ...actor,
       });
       if (result.report.incident_id !== incident.id) {
         throw new Error("复盘报告响应与当前 Incident 不一致");
@@ -509,6 +587,9 @@ export const useIncidentStore = defineStore("incidents", () => {
     evidenceBoard.value = null;
     evidenceBoardLoading.value = false;
     evidenceBoardError.value = null;
+    starting.value = false;
+    startError.value = null;
+    startNotice.value = null;
     closeLoading.value = false;
     closeError.value = null;
     closeMessage.value = null;
@@ -540,6 +621,10 @@ export const useIncidentStore = defineStore("incidents", () => {
     evidenceBoard,
     evidenceBoardLoading,
     evidenceBoardError,
+    starting,
+    startError,
+    startNotice,
+    startSelected,
     closeLoading,
     closeError,
     closeMessage,
@@ -548,6 +633,8 @@ export const useIncidentStore = defineStore("incidents", () => {
     reportError,
     reportMessage,
     loadIncidents,
+    nextBefore,
+    clearList,
     selectIncident,
     refreshSelectedWorkroom,
     refreshSelectedReport,

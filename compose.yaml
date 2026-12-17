@@ -12,13 +12,13 @@ x-investigation-worker: &investigation-worker
     - -m
     - opsswarm.worker.main
   restart: unless-stopped
-  stop_grace_period: ${OPSSWARM_WORKER_STOP_GRACE_PERIOD:-2m}
+  stop_grace_period: ${OPSSWARM_WORKER_STOP_GRACE_PERIOD:-6m}
   environment: &investigation-worker-environment
     OPSSWARM_DATABASE_URL: postgresql+psycopg://opsswarm:local-development-only@control-db:5432/opsswarm
     OPSSWARM_CHECKPOINT_DATABASE_URL: postgresql://opsswarm:local-development-only@control-db:5432/opsswarm_checkpoints
     OPSSWARM_WORKER_POLL_INTERVAL_SECONDS: ${OPSSWARM_WORKER_POLL_INTERVAL_SECONDS:-1}
-    OPSSWARM_WORKER_LEASE_DURATION_SECONDS: ${OPSSWARM_WORKER_LEASE_DURATION_SECONDS:-120}
-    OPSSWARM_WORKER_PROCESSING_TIMEOUT_SECONDS: ${OPSSWARM_WORKER_PROCESSING_TIMEOUT_SECONDS:-100}
+    OPSSWARM_WORKER_LEASE_DURATION_SECONDS: ${OPSSWARM_WORKER_LEASE_DURATION_SECONDS:-360}
+    OPSSWARM_WORKER_PROCESSING_TIMEOUT_SECONDS: ${OPSSWARM_WORKER_PROCESSING_TIMEOUT_SECONDS:-300}
     OPSSWARM_WORKER_BASE_RETRY_DELAY_SECONDS: ${OPSSWARM_WORKER_BASE_RETRY_DELAY_SECONDS:-5}
     OPSSWARM_WORKER_MAX_RETRY_DELAY_SECONDS: ${OPSSWARM_WORKER_MAX_RETRY_DELAY_SECONDS:-300}
     OPSSWARM_OTEL_ENABLED: ${OPSSWARM_OTEL_ENABLED:-false}
@@ -30,7 +30,7 @@ x-investigation-worker: &investigation-worker
     LLM_BASE_URL: ${LLM_BASE_URL:-}
     LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0}
     LLM_THINKING_MODE: ${LLM_THINKING_MODE:-provider_default}
-    LLM_STRUCTURED_OUTPUT_METHOD: ${LLM_STRUCTURED_OUTPUT_METHOD:-json_schema}
+    LLM_STRUCTURED_OUTPUT_METHOD: ${LLM_STRUCTURED_OUTPUT_METHOD:-function_calling}
     LLM_BUDGET_PROFILE_ID: ${LLM_BUDGET_PROFILE_ID:-}
     LLM_CONTEXT_WINDOW_TOKENS: ${LLM_CONTEXT_WINDOW_TOKENS:-}
     LLM_INPUT_COST_PER_MILLION_USD: ${LLM_INPUT_COST_PER_MILLION_USD:-${EVALUATION_INPUT_COST_PER_MILLION_USD:-}}
@@ -205,8 +205,6 @@ services:
       OPSSWARM_EXECUTOR_FAULT_LAB_BASE_URL: http://order-service:8000
       OPSSWARM_OPERATOR_AUTH_MODE: ${OPSSWARM_OPERATOR_AUTH_MODE:-legacy_local}
       OPSSWARM_OPERATOR_AUTH_CREDENTIALS: ${OPSSWARM_OPERATOR_AUTH_CREDENTIALS:-[]}
-      OPSSWARM_VERIFIER_FAULT_LAB_BASE_URL: http://order-service:8000
-      OPSSWARM_VERIFIER_PROMETHEUS_BASE_URL: http://prometheus:9090
       OPSSWARM_OTEL_ENABLED: ${OPSSWARM_OTEL_ENABLED:-false}
       OPSSWARM_OTEL_TRACES_ENDPOINT: http://jaeger:4318/v1/traces
       OPSSWARM_OTEL_SAMPLE_RATIO: ${OPSSWARM_OTEL_SAMPLE_RATIO:-1}
@@ -626,20 +624,10 @@ services:
     networks:
       - telemetry
 
-  investigation-worker-frozen:
-    <<: *investigation-worker
-    environment:
-      <<: *investigation-worker-environment
-      OPSSWARM_WORKER_DATA_SOURCE_MODE: frozen
-      OPSSWARM_WORKER_ENABLE_DYNAMIC_WORKFLOW: ${OPSSWARM_WORKER_ENABLE_DYNAMIC_WORKFLOW:-false}
-    networks:
-      - control
-
   investigation-worker-live:
     <<: *investigation-worker
     environment:
       <<: *investigation-worker-environment
-      OPSSWARM_WORKER_DATA_SOURCE_MODE: live
       OPSSWARM_INVESTIGATION_PROMETHEUS_BASE_URL: http://prometheus:9090
       OPSSWARM_INVESTIGATION_CHANGE_BASE_URL: http://change-service:8000
       OPSSWARM_INVESTIGATION_RUNTIME_BASE_URL: http://order-service:8000
@@ -667,39 +655,6 @@ services:
       - control
       - lab
       - telemetry
-
-  verification-worker:
-    <<: *opsswarm-runtime
-    init: true
-    command:
-      - python
-      - -m
-      - opsswarm.verification.main
-    restart: unless-stopped
-    environment:
-      OPSSWARM_DATABASE_URL: postgresql+psycopg://opsswarm:local-development-only@control-db:5432/opsswarm
-      OPSSWARM_VERIFIER_PROMETHEUS_BASE_URL: http://prometheus:9090
-      OPSSWARM_VERIFICATION_WORKER_POLL_INTERVAL_SECONDS: ${OPSSWARM_VERIFICATION_WORKER_POLL_INTERVAL_SECONDS:-1}
-      OPSSWARM_VERIFICATION_WORKER_LEASE_DURATION_SECONDS: ${OPSSWARM_VERIFICATION_WORKER_LEASE_DURATION_SECONDS:-15}
-      OPSSWARM_VERIFICATION_WORKER_BASE_RETRY_DELAY_SECONDS: ${OPSSWARM_VERIFICATION_WORKER_BASE_RETRY_DELAY_SECONDS:-2}
-      OPSSWARM_VERIFICATION_WORKER_MAX_RETRY_DELAY_SECONDS: ${OPSSWARM_VERIFICATION_WORKER_MAX_RETRY_DELAY_SECONDS:-60}
-    depends_on:
-      control-migrate:
-        condition: service_completed_successfully
-      order-service:
-        condition: service_healthy
-      prometheus:
-        condition: service_healthy
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    networks:
-      - control
-      - lab
 
 networks:
   control:

@@ -5,13 +5,15 @@ from datetime import datetime
 from uuid import UUID, uuid5
 
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from opsswarm.approval.conditions.queries import raw_content_hash
 from opsswarm.identity.tables import OperatorAuthorizationRow
 from opsswarm.incidents.persistence.tables import IncidentRow
 from opsswarm.investigation.budget.policy import CallBudgetExceeded, remaining_time
+from opsswarm.investigation.candidate.store import utc_now
 from opsswarm.investigation.context.hashing import content_hash
+from opsswarm.investigation.human_wait.state import lock_wait_run
 from opsswarm.investigation.persistence.lease import normalized_now
 from opsswarm.investigation.persistence.tables import InvestigationRunRow
 from opsswarm.investigation.reinvestigation_candidate.contracts import (
@@ -25,6 +27,7 @@ from opsswarm.investigation.reinvestigation_routing.source import current_basis
 from opsswarm.planning.reinvestigation_candidate.authorization import validate_admission
 from opsswarm.planning.reinvestigation_candidate.contracts import (
     POLICY_VERSION,
+    ReflowPlanAuditPage,
     ReflowPlanAuditRecord,
     ReflowPlanCommand,
     ReflowPlanError,
@@ -158,3 +161,43 @@ async def read_plan(
         raise ReflowPlanError(
             "reflow_plan_integrity_violation", "候选计划历史材料无法通过核验"
         ) from error
+
+
+class ReflowPlanQueries:
+    """读取已保存的历史记录及可信命令审计。"""
+
+    def __init__(
+        self, factory: async_sessionmaker[AsyncSession], *, clock: Callable[[], datetime] = utc_now
+    ) -> None:
+        self._factory, self._clock = factory, clock
+
+    async def get(self, run_id: UUID, job_id: UUID) -> ReflowPlanView:
+        async with self._factory() as session, session.begin():
+            run = await lock_wait_run(session, run_id, read=True)
+            return await read_plan(session, run, job_id, clock=self._clock)
+
+    async def list_commands(
+        self, run_id: UUID, job_id: UUID, *, after_cursor: int = 0, limit: int = 50
+    ) -> ReflowPlanAuditPage:
+        if after_cursor < 0 or not 1 <= limit <= 100:
+            raise ValueError("规划审计分页参数不合法")
+        async with self._factory() as session, session.begin():
+            run = await lock_wait_run(session, run_id, read=True)
+            rows = list(
+                await session.scalars(
+                    select(ReflowPlanCommandRow)
+                    .where(
+                        ReflowPlanCommandRow.investigation_run_id == run_id,
+                        ReflowPlanCommandRow.candidate_job_id == job_id,
+                        ReflowPlanCommandRow.cursor > after_cursor,
+                    )
+                    .order_by(ReflowPlanCommandRow.cursor)
+                    .limit(limit + 1)
+                )
+            )
+            records = tuple([await validated_audit(session, row) for row in rows[:limit]])
+            if any(record.plan_id is not None for record in records):
+                await read_plan(session, run, job_id, clock=self._clock)
+            return ReflowPlanAuditPage(
+                items=records, next_cursor=records[-1].cursor if len(rows) > limit else None
+            )

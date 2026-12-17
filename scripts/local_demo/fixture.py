@@ -3,7 +3,8 @@
 import json
 
 from opsswarm.investigation.context.prompts import HYPOTHESIS_REVIEW_PROMPT, OPEN_HYPOTHESIS_PROMPT
-from scripts.local_demo.config import FROZEN_HANDOFF_TITLE, MODEL
+from opsswarm.investigation.review.contracts import ScopedReviewProposal
+from scripts.local_demo.config import LIVE_HANDOFF_TITLE, MODEL
 
 
 def _review(ids, *, human=False) -> dict:
@@ -29,8 +30,19 @@ def completion(payload: dict) -> dict:
     tools = [tool["function"]["name"] for tool in payload["tools"]]
     name = tools[0]
     incident = data.get("incident")
-    frozen_handoff = isinstance(incident, dict) and incident.get("title") == FROZEN_HANDOFF_TITLE
-    if "new_evidence" in data:
+    follow_up_case = isinstance(incident, dict) and incident.get("title") == LIVE_HANDOFF_TITLE
+    if name == "ModelAnswer":
+        evidence = data["evidence"]
+        answer = dict(
+            status="grounded" if evidence else "insufficient",
+            text=(
+                "固定演练模型引用当前调查记录。" + evidence[0]["summary"][:200]
+                if evidence
+                else "当前未保存可引用证据。"
+            ),
+            citations=[evidence[0]["number"]] if evidence else [],
+        )
+    elif "new_evidence" in data:
         items = data["new_evidence"]["evidence"]
         answer = dict(
             specialist="change",
@@ -85,7 +97,7 @@ def completion(payload: dict) -> dict:
             ][:1]
         )
     elif "policy" in data and "round_number" in data:
-        roles = ("log", "metric") if frozen_handoff else ("log", "metric", "change")
+        roles = ("log", "metric") if follow_up_case else ("log", "metric", "change")
         answer = dict(
             round_number=1,
             goal="按专业读取现场材料",
@@ -96,14 +108,24 @@ def completion(payload: dict) -> dict:
         )
     elif "open_hypothesis" in data:
         answer = _review([], human=True)
-        if frozen_handoff and messages[0]["content"] == HYPOTHESIS_REVIEW_PROMPT:
+        if follow_up_case and messages[0]["content"].startswith(HYPOTHESIS_REVIEW_PROMPT):
+            question = "故障前有哪些发布变更？"
+            suggestion = dict(role="change", question=question, rationale="核对发布依据")
+            if name == ScopedReviewProposal.__name__:
+                suggestion["targets"] = [
+                    dict(
+                        service_name=incident["service_name"],
+                        kind="change",
+                        signal="deployment_changes",
+                        question=question,
+                        lookback_seconds=600,
+                    )
+                ]
             answer.update(
                 rationale="日志与指标说明故障存在，仍需核对发布记录",
                 evidence_gaps=["缺少结构化发布变更"],
                 suggested_direction="follow_up",
-                follow_up_suggestions=[
-                    dict(role="change", question="故障前有哪些发布变更？", rationale="核对发布依据")
-                ],
+                follow_up_suggestions=[suggestion],
             )
     elif "working_summaries" not in data:
         catalog = data["evidence_catalog"]
@@ -125,17 +147,21 @@ def completion(payload: dict) -> dict:
                 confidence=0.7,
             )
     else:
-        first_frozen = frozen_handoff and messages[0]["content"] == OPEN_HYPOTHESIS_PROMPT
+        first_follow_up_round = follow_up_case and messages[0]["content"].startswith(
+            OPEN_HYPOTHESIS_PROMPT
+        )
         evidence = data["evidence"]
         support = (
-            evidence if first_frozen else [item for item in evidence if item["kind"] == "change"]
+            evidence
+            if first_follow_up_round
+            else [item for item in evidence if item["kind"] == "change"]
         )
         if not support:
             raise ValueError("缺少实际材料，不能制造演示依据")
         answer = dict(
             statement=(
-                "固定日志与指标记录了业务失败，仍需补充发布依据"
-                if first_frozen
+                "现场日志与指标记录了业务失败，仍需补充发布依据"
+                if first_follow_up_round
                 else "发布记录与业务失败的关系需要工程师核对"
             ),
             confidence=0.7,
@@ -143,6 +169,8 @@ def completion(payload: dict) -> dict:
             counter_evidence_ids=[],
             unresolved_questions=["等待人工核对当前演练发布"],
         )
+        if "SynthesisDecision" in tools:
+            name, answer = "SynthesisDecision", {"hypothesis": answer}
     if name not in tools:
         raise ValueError("响应工具不在本次授权集合内")
     return dict(

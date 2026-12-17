@@ -8,18 +8,8 @@ from fastapi.responses import JSONResponse
 from pydantic import JsonValue
 
 from opsswarm.approval import (
-    ActionPlanDoesNotRequireApproval,
-    ActionPlanNotCurrent,
-    ActionPlanNotDecidable,
-    ActionPlanNotExecutable,
-    ActionPlanNotSubmittable,
-    ApprovalActionPlanNotFound,
-    ApprovalDeciderMustBeHuman,
     ApprovalError,
     ApprovalPlanIntegrityViolation,
-    ApprovalRequestAlreadyDecided,
-    ApprovalRequesterMustBeHuman,
-    ApprovalRequestExpired,
     ApprovalRequestNotFound,
 )
 from opsswarm.approval.candidate.contracts import RequestError
@@ -31,14 +21,7 @@ from opsswarm.control_plane.schemas import ApiErrorResponse
 from opsswarm.evaluation.errors import EvaluationAttemptNotFound, EvaluationRunNotFound
 from opsswarm.execution import (
     ExecutionError,
-    ExecutionLeaseLost,
-    OperationExecutionFailed,
     OperationExecutionNotFound,
-    OperationIdempotencyConflict,
-    OperationNotAuthorized,
-    OperationStepAlreadyRunning,
-    OperationStepAlreadySucceeded,
-    OperationStepNotFound,
 )
 from opsswarm.execution.candidate.contracts import PreflightError
 from opsswarm.execution.conditions.contracts import ConditionError
@@ -73,15 +56,11 @@ from opsswarm.investigation.reinvestigation.contracts import ReinvestigationErro
 from opsswarm.investigation.reinvestigation_coordination.contracts import ReflowError
 from opsswarm.investigation.settlement.contracts import SettlementError
 from opsswarm.planning import (
-    ActionPlanCapabilityUnavailable,
     ActionPlanNotFound,
-    ActionPlanNotReady,
-    HypothesisNotSupported,
     PlanningError,
     UnsafeConfigurationRollbackTarget,
     UnsafeDependencyRestoreTarget,
     UnsafeRollbackTarget,
-    UnsupportedPlanningRootCause,
 )
 from opsswarm.planning.candidate.contracts import PlanError
 from opsswarm.planning.reinvestigation_candidate.contracts import ReflowPlanError
@@ -90,13 +69,11 @@ from opsswarm.reports import (
     IncidentReportIntegrityViolation,
     IncidentReportNotFound,
     IncidentReportNotReady,
+    IncidentReportSourceInvalid,
     IncidentReportTooLarge,
 )
 from opsswarm.verification import (
-    OperationExecutionNotVerifiable,
-    UnsupportedVerificationRule,
     VerificationError,
-    VerificationRunCompleted,
     VerificationRunNotFound,
     VerificationWorkItemNotFound,
 )
@@ -274,34 +251,7 @@ async def handle_planning_error(
             details={"run_id": str(error.run_id)},
         )
         return _json_response(response, status.HTTP_404_NOT_FOUND)
-    if isinstance(error, ActionPlanNotReady):
-        response = ApiErrorResponse(
-            error_code="action_plan_not_ready",
-            message=str(error),
-            details={
-                "run_id": str(error.run_id),
-                "reason_code": error.reason_code,
-            },
-        )
-    elif isinstance(error, HypothesisNotSupported):
-        response = ApiErrorResponse(
-            error_code="hypothesis_not_supported",
-            message=str(error),
-            details={"hypothesis_status": error.status.value},
-        )
-    elif isinstance(error, UnsupportedPlanningRootCause):
-        response = ApiErrorResponse(
-            error_code="unsupported_planning_root_cause",
-            message=str(error),
-            details={"root_cause": error.root_cause.value},
-        )
-    elif isinstance(error, ActionPlanCapabilityUnavailable):
-        response = ApiErrorResponse(
-            error_code="action_plan_capability_unavailable",
-            message=str(error),
-            details=error.capability.model_dump(mode="json"),
-        )
-    elif isinstance(error, UnsafeRollbackTarget):
+    if isinstance(error, UnsafeRollbackTarget):
         response = ApiErrorResponse(
             error_code="unsafe_rollback_target",
             message=str(error),
@@ -326,84 +276,13 @@ async def handle_approval_error(
     error: ApprovalError,
 ) -> JSONResponse:
     http_status = status.HTTP_409_CONFLICT
-    if isinstance(error, ApprovalActionPlanNotFound):
-        response = ApiErrorResponse(
-            error_code="approval_action_plan_not_found",
-            message=str(error),
-            details={"plan_id": str(error.plan_id)},
-        )
-        http_status = status.HTTP_404_NOT_FOUND
-    elif isinstance(error, ApprovalRequestNotFound):
+    if isinstance(error, ApprovalRequestNotFound):
         response = ApiErrorResponse(
             error_code="approval_request_not_found",
             message=str(error),
             details={"request_id": str(error.request_id)},
         )
         http_status = status.HTTP_404_NOT_FOUND
-    elif isinstance(error, ActionPlanNotCurrent):
-        response = ApiErrorResponse(
-            error_code="action_plan_not_current",
-            message=str(error),
-            details={
-                "plan_id": str(error.plan_id),
-                "current_plan_id": str(error.current_plan_id),
-            },
-        )
-    elif isinstance(error, ActionPlanNotSubmittable):
-        response = ApiErrorResponse(
-            error_code="action_plan_not_submittable",
-            message=str(error),
-            details={"plan_id": str(error.plan_id), "status": error.status},
-        )
-    elif isinstance(error, ActionPlanDoesNotRequireApproval):
-        response = ApiErrorResponse(
-            error_code="action_plan_does_not_require_approval",
-            message=str(error),
-        )
-    elif isinstance(error, ActionPlanNotExecutable):
-        response = ApiErrorResponse(
-            error_code="action_plan_not_executable",
-            message=str(error),
-            details={
-                "plan_id": str(error.plan_id),
-                "action_type": error.action_type,
-            },
-        )
-    elif isinstance(error, ApprovalRequesterMustBeHuman):
-        response = ApiErrorResponse(
-            error_code="approval_requester_must_be_human",
-            message=str(error),
-        )
-    elif isinstance(error, ApprovalDeciderMustBeHuman):
-        response = ApiErrorResponse(
-            error_code="approval_decider_must_be_human",
-            message=str(error),
-        )
-    elif isinstance(error, ApprovalRequestAlreadyDecided):
-        response = ApiErrorResponse(
-            error_code="approval_request_already_decided",
-            message=str(error),
-            details={
-                "request_id": str(error.request_id),
-                "current_status": error.current_status,
-                "requested_decision": error.requested_decision,
-            },
-        )
-    elif isinstance(error, ApprovalRequestExpired):
-        response = ApiErrorResponse(
-            error_code="approval_request_expired",
-            message=str(error),
-            details={
-                "request_id": str(error.request_id),
-                "expires_at": error.expires_at,
-            },
-        )
-    elif isinstance(error, ActionPlanNotDecidable):
-        response = ApiErrorResponse(
-            error_code="action_plan_not_decidable",
-            message=str(error),
-            details={"plan_id": str(error.plan_id), "status": error.status},
-        )
     elif isinstance(error, ApprovalPlanIntegrityViolation):
         response = ApiErrorResponse(
             error_code="approval_plan_integrity_violation",
@@ -420,69 +299,13 @@ async def handle_execution_error(
     error: ExecutionError,
 ) -> JSONResponse:
     http_status = status.HTTP_409_CONFLICT
-    if isinstance(error, OperationStepNotFound):
-        response = ApiErrorResponse(
-            error_code="operation_step_not_found",
-            message=str(error),
-            details={"step_id": str(error.step_id)},
-        )
-        http_status = status.HTTP_404_NOT_FOUND
-    elif isinstance(error, OperationExecutionNotFound):
+    if isinstance(error, OperationExecutionNotFound):
         response = ApiErrorResponse(
             error_code="operation_execution_not_found",
             message=str(error),
             details={"execution_id": str(error.execution_id)},
         )
         http_status = status.HTTP_404_NOT_FOUND
-    elif isinstance(error, OperationExecutionFailed):
-        response = ApiErrorResponse(
-            error_code="operation_execution_failed",
-            message=str(error),
-            details={
-                "execution_id": str(error.execution_id),
-                "operation_error_code": error.error_code,
-            },
-        )
-        http_status = status.HTTP_502_BAD_GATEWAY
-    elif isinstance(error, OperationNotAuthorized):
-        response = ApiErrorResponse(
-            error_code="operation_not_authorized",
-            message=str(error),
-            details={
-                "step_id": str(error.step_id),
-                "reason_code": error.reason_code,
-            },
-        )
-    elif isinstance(error, OperationIdempotencyConflict):
-        response = ApiErrorResponse(
-            error_code="operation_idempotency_conflict",
-            message=str(error),
-            details={"idempotency_key": error.idempotency_key},
-        )
-    elif isinstance(error, OperationStepAlreadyRunning):
-        response = ApiErrorResponse(
-            error_code="operation_step_already_running",
-            message=str(error),
-            details={
-                "step_id": str(error.step_id),
-                "execution_id": str(error.execution_id),
-            },
-        )
-    elif isinstance(error, OperationStepAlreadySucceeded):
-        response = ApiErrorResponse(
-            error_code="operation_step_already_succeeded",
-            message=str(error),
-            details={
-                "step_id": str(error.step_id),
-                "execution_id": str(error.execution_id),
-            },
-        )
-    elif isinstance(error, ExecutionLeaseLost):
-        response = ApiErrorResponse(
-            error_code="execution_lease_lost",
-            message=str(error),
-            details={"execution_id": str(error.execution_id)},
-        )
     else:
         response = ApiErrorResponse(error_code="execution_error", message=str(error))
     return _json_response(response, http_status)
@@ -507,33 +330,6 @@ async def handle_verification_error(
             details={"work_item_id": str(error.work_item_id)},
         )
         http_status = status.HTTP_404_NOT_FOUND
-    elif isinstance(error, OperationExecutionNotVerifiable):
-        response = ApiErrorResponse(
-            error_code="operation_execution_not_verifiable",
-            message=str(error),
-            details={
-                "execution_id": str(error.execution_id),
-                "reason_code": error.reason_code,
-            },
-        )
-    elif isinstance(error, VerificationRunCompleted):
-        response = ApiErrorResponse(
-            error_code="verification_run_completed",
-            message=str(error),
-            details={
-                "run_id": str(error.run_id),
-                "status": error.status,
-            },
-        )
-    elif isinstance(error, UnsupportedVerificationRule):
-        response = ApiErrorResponse(
-            error_code="unsupported_verification_rule",
-            message=str(error),
-            details={
-                "signal": error.signal,
-                "operator": error.operator,
-            },
-        )
     else:
         response = ApiErrorResponse(error_code="verification_error", message=str(error))
     return _json_response(response, http_status)
@@ -559,6 +355,12 @@ async def handle_incident_report_error(
                 "incident_id": str(error.incident_id),
                 "status": error.status,
             },
+        )
+    elif isinstance(error, IncidentReportSourceInvalid):
+        response = ApiErrorResponse(
+            error_code="incident_report_source_invalid",
+            message=str(error),
+            details={"incident_id": str(error.incident_id)},
         )
     elif isinstance(error, IncidentReportTooLarge):
         response = ApiErrorResponse(

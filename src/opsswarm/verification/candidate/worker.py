@@ -10,13 +10,13 @@ from opsswarm.verification.candidate.policy import (
     RECOVERY_LEASE_SECONDS,
 )
 from opsswarm.verification.candidate.probe import Probe, ProbeFailure
-from opsswarm.verification.candidate.store import CandidateRecoveryStore
+from opsswarm.verification.candidate.sampling_store import CandidateRecoverySamplingStore
 
 
 class CandidateRecoveryWorker:
     def __init__(
         self,
-        store: CandidateRecoveryStore,
+        store: CandidateRecoverySamplingStore,
         *,
         probe: Probe,
         worker_id: str,
